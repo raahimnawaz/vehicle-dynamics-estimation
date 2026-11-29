@@ -1,6 +1,6 @@
 # Roadmap
 
-The full scoping behind the [README](../README.md#roadmap)'s summary (section numbers refer to [RESULTS.md](RESULTS.md)): what each open item involves, the predictions made in advance, and the approach that was tried and rejected.
+What is done and what is open (section numbers refer to [RESULTS.md](RESULTS.md)): what each open item involves, the predictions made in advance, and the approach that was tried and rejected.
 
 - [x] First-principles forward model + RK4 solver
 - [x] Batch / EKF / NN estimators on synthetic data
