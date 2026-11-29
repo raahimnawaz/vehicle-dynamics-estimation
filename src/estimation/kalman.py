@@ -21,8 +21,7 @@ scenarios you almost certainly need to override:
     realistic for raw GPS but overestimates wheel-speed or fused INS.
 
 These overrides are made explicitly at the call sites in
-`src/scenarios/runner.py` and `src/scenarios/mismatch.py`; see those for the
-recommended values per scenario.
+`src/scenarios/runner.py`.
 """
 
 from __future__ import annotations

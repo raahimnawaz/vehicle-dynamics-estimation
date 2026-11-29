@@ -1,11 +1,8 @@
-"""Slip-aware longitudinal braking model.
+"""Tyre curves, and a braking model in which slip is given.
 
-We deliberately *do not* simulate full wheel rotational dynamics, because they
-are an order of magnitude stiffer than the vehicle's translational dynamics and
-would force a sub-millisecond integrator. A real ABS / brake controller produces
-a slip profile s(t) by modulating brake pressure; we abstract that to a
-caller-supplied schedule. The PINN's job is then to recover mu(s) from observed
-(v, s, dv/dt) trajectories without prescribing the tire curve's functional form.
+Here slip follows a caller-supplied schedule, which isolates the tyre-curve
+recovery in `src/ml/pinn.py`. `src/physics/braking.py` simulates the wheel, so
+that slip follows from brake pressure.
 
 State: x = v (longitudinal velocity). External input: s(t) in [0, ~0.3].
 
@@ -60,7 +57,7 @@ K_DRAG = DEFAULTS["k"] / DEFAULTS["m"]
 PACEJKA_DRY = {"B": 10.0, "C": 1.9, "D": 0.9,  "E": 0.5}
 PACEJKA_WET = {"B": 12.0, "C": 2.0, "D": 0.55, "E": 0.6}
 
-# The keyword defaults of `mu_pacejka`, `pacejka_peak` and `mu_combined` below
+# The keyword defaults of `mu_pacejka` and `pacejka_peak` below
 # are taken from PACEJKA_DRY rather than written out again, for the same reason
 # K_DRAG exists: a second copy of a physical constant is a second chance to get
 # it wrong. They previously read `E = 0.97` against PACEJKA_DRY's 0.5, so any
@@ -165,80 +162,4 @@ def sweep_slip(s_max: float = 0.35, t_total: float = 4.0, hold_start: float = 0.
             return 0.0
         u = (ti - hold_start) / max(t_total - hold_start, 1e-9)
         return s_max * min(max(u, 0.0), 1.0)
-    return schedule
-
-
-# ---------------------------------------------------------------------------
-# Combined slip: the friction ellipse
-# ---------------------------------------------------------------------------
-#
-# Everything above treats the tire as though its entire friction budget were
-# available longitudinally. It is not. A tire has one contact patch and one
-# limit; force spent turning is not available for stopping. The standard
-# lumped model is the friction ellipse,
-#
-#     (F_x / (mu_x N))^2 + (F_y / (mu_y N))^2 <= 1,
-#
-# which with mu_x = mu_y is a circle. Writing n for the fraction of the budget
-# already spent laterally, n = a_y / (g * D), the longitudinal coefficient
-# that remains is mu(s) * sqrt(1 - n^2).
-#
-# This is a lumped single-track approximation, not a combined-slip Pacejka
-# model: it derates the whole mu(s) curve by one scalar rather than solving
-# for the (kappa, alpha) force surface with the G_x-alpha / G_y-kappa
-# weighting functions of Pacejka (2002) sec. 4.3.2. It also assumes lateral
-# demand is an exogenous input rather than a state, which is what keeps the
-# model 1-DOF -- see the Roadmap in the README for what dropping each of those
-# assumptions costs.
-
-
-def lateral_utilisation(a_y, D: float = 0.9, g: float = None):
-    """Fraction of the friction budget spent laterally, n = a_y / (g * D).
-
-    `a_y` is lateral acceleration in m/s^2, `D` the tire's peak friction
-    coefficient. n = 1 means the tire is at its limit in pure cornering and
-    has no longitudinal capacity left.
-    """
-    g = DEFAULTS["g"] if g is None else g
-    return np.abs(np.asarray(a_y, dtype=float)) / max(g * D, 1e-9)
-
-
-def friction_ellipse(n_lat):
-    """Longitudinal derating factor sqrt(1 - n^2) from the friction ellipse.
-
-    Exactly 1.0 at n = 0 (straight-line braking, full budget available) and
-    0.0 at n = 1 (tire saturated laterally). Clipped outside [0, 1] so an
-    over-demanded corner returns zero longitudinal capacity rather than a NaN.
-    """
-    n = np.clip(np.asarray(n_lat, dtype=float), 0.0, 1.0)
-    return np.sqrt(np.clip(1.0 - n * n, 0.0, None))
-
-
-def mu_combined(s, n_lat, B: float = PACEJKA_DRY["B"], C: float = PACEJKA_DRY["C"],
-                D: float = PACEJKA_DRY["D"], E: float = PACEJKA_DRY["E"]):
-    """Longitudinal friction under combined slip: mu(s) * sqrt(1 - n^2).
-
-    The factorisation is the whole point for the 2D PINN in `src/ml/pinn.py`:
-    the network is given (s, n) and has to split the product back into a slip
-    curve and a derating factor without being told which is which.
-    """
-    return mu_pacejka(s, B, C, D, E) * friction_ellipse(n_lat)
-
-
-def corner_demand(n_max: float = 0.6, ramp: float = 1.2, hold_start: float = 0.4):
-    """Lateral-demand schedule: hold straight, ramp into a corner, then hold.
-
-    Given its own `hold_start` and `ramp` rather than reusing the slip
-    schedule's, so that lateral demand is not an exact function of slip. That
-    exact case is the one that defeats the factorisation in `mu_combined`:
-    with n rigidly tied to s the network can trade any amount of one factor
-    against the other and still fit the data. Merely *correlated* inputs are
-    fine -- see `src/ml/pinn.py::generate_dataset_combined` for the measured
-    difference between the two.
-    """
-    def schedule(ti: float) -> float:
-        if ti < hold_start:
-            return 0.0
-        u = (ti - hold_start) / max(ramp, 1e-9)
-        return n_max * min(max(u, 0.0), 1.0)
     return schedule

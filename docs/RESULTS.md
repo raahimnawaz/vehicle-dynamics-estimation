@@ -6,10 +6,10 @@ Every experiment behind the [README](../README.md): setup, tables, ablations and
 
 What these numbers do and do not show:
 
-- **Longitudinal braking only.** Lateral demand enters as an exogenous input (§3c). There is no bicycle model, yaw dynamics or load transfer.
-- **Ground truth is simulated.** Every recovery error is measured against a known Pacejka curve. The one real clip (§2) has no ground truth.
-- **Slip is an input, not a state.** Wheel rotational dynamics are not simulated, so the loop is never closed. The estimators are given noisy vehicle velocity; on a real vehicle, slip is derived from wheel speed against an *estimated* vehicle speed, which is circular, since $v$ is what the estimator is producing.
-- **The PINNs see more than the baselines.** They receive the slip trajectory noiseless, and PINN-B and PINN-C also get their second channel (brake pressure, lateral utilisation) noiseless and perfectly time-aligned, built from ground truth. Batch, EKF and the MLP see only noisy velocity. Brake pressure and lateral acceleration are real CAN and IMU signals, but not clean ones, so §4 compares partly *more information* against *a different algorithm*. Re-running it on equal information is the first [Roadmap](ROADMAP.md) item.
+- **Simulated truth.** Recovery errors are measured against known tyres. The one real clip (§2) has no ground truth.
+- **§3 gives the networks slip.** §3a and §3b isolate the tyre-curve problem: slip follows a schedule and is known exactly. §3c and §4 simulate the wheel, and slip has to be worked out from noisy sensors.
+- **One lumped wheel.** No load transfer, no front-to-rear split, no bicycle or yaw model. Lateral acceleration is an input; the tyre's lateral force is not solved for.
+- **Known to every model in §4:** mass, wheel inertia, drag and the sensor noise levels. Unknown: tyre curve, cornering loss, brake gain and, in calibration, the exact rolling radius.
 
 ---
 
@@ -51,7 +51,7 @@ $$\mu(s) \;=\; D \cdot \sin\!\Big( C \cdot \arctan\!\big( B s - E (B s - \arctan
 
 The curve **rises, peaks near $s \approx 0.13$, then falls**. Left of the peak the tire is self-correcting (more slip, more force); right of it $d\mu/ds < 0$ and the loop inverts, so slip grows until the wheel locks. Holding the operating point just left of the peak is what an ABS controller exists to do.
 
-Two networks recover this curve from the same noisy braking data (figure below), illustrating the cost of prior strength; a third (§3c) adds the lateral axis.
+Two networks recover this curve from the same noisy braking data (figure below), illustrating the cost of prior strength; a third (§3c) adds cornering and wheel dynamics.
 
 ![Recovering the tire curve from noisy braking data](../results/pinn_recovery.png)
 
@@ -77,7 +77,7 @@ A small MLP $\mu_\theta : s \mapsto \mu$ trained against the ODE residual, with 
 | `lam_concave = 1.0` | 0.300, 0.300, 0.300 | 0.061 |
 | `lam_concave = 0.0` | 0.124, 0.127, 0.125 | **0.013** |
 
-The 1D problem is well posed: $\mu(s)$ is the only unknown, so the ODE residual already determines it and a shape prior can only add bias. Only $\mu(0) = 0$ remains, and that is physics, not a guess about shape. The 2D nets turned out the same way ([C6](CORRECTIONS.md#c6--a-shape-prior-that-was-standing-in-for-an-under-weighted-anchor)): every net here now trains shape-prior free, pinned only by identities true by construction. Full history in [C3](CORRECTIONS.md#c3--a-shape-prior-that-penalised-the-ground-truth).
+The 1D problem is well posed: $\mu(s)$ is the only unknown, so the ODE residual already determines it and a shape prior can only add bias. Only $\mu(0) = 0$ remains, and that is physics, not a guess about shape. Later networks turned out the same way ([C6](CORRECTIONS.md#c6--a-shape-prior-that-was-standing-in-for-an-under-weighted-anchor)): every net here trains shape-prior free, pinned only by identities true by construction. Full history in [C3](CORRECTIONS.md#c3--a-shape-prior-that-penalised-the-ground-truth).
 
 ### 3b. Grey-box Pacejka (`PacejkaNet`)
 
@@ -94,108 +94,107 @@ The industry-standard approach: four learnable scalars $(B, C, D, E)$ through th
 
 **Why both?** `PacejkaNet` reaches 0.007 because it *knows the family*; `MuNet` reaches 0.013 without that assumption. That gap is the real cost of being function-free, and it is much smaller than it looked while a misspecified prior was in the way (0.053 against 0.007): **most of the apparent price of dropping structural assumptions was the price of adding a wrong one.** If you know your tire family, take the grey-box. `MuNet` earns its place when the truth sits outside the family you would have assumed.
 
-### 3c. Combined slip: the friction ellipse (`MuNetCombined`)
+### 3c. One network for braking and cornering (`WheelPINN`)
 
-A tire has one friction budget, and force spent turning is not available for stopping. The standard lumped model is the **friction ellipse**: with $n = a_y / (g D)$ the share of the budget spent laterally, the longitudinal coefficient that remains is
+Brake pressure $p$ makes torque at the wheel, the wheel slips, and slip makes force:
 
-$$\mu_x(s, n) \;=\; \mu(s)\,\sqrt{1 - n^2}.$$
+$$m\,\dot v = -F - k v^2, \qquad I\,\dot\omega = R F - K_b\,p, \qquad F = m g\,\mu(s)\,\ell(a_y), \qquad s = 1 - \frac{R\omega}{v}$$
 
-`MuNetCombined` is handed $(s, n)$ and has to factorise that product back into a tire curve and a derating factor, without being told the second factor is $\sqrt{1-n^2}$.
+The pressure in the line follows the pedal with a lag, so a slow brake delays the torque and through it the slip. Force at a given slip does not depend on pressure. The car logs four noisy channels at 100 Hz:
 
-![Combined-slip PINN recovery](../results/pinn_combined_recovery.png)
-
-| | value |
+| channel | noise (1σ) |
 |---|---:|
-| Architecture | two heads, $\mu(s)$ and $\mathrm{ellipse}(n)$, 1 → 32 → 32 → 1 each |
-| Training | 4,451 collocation points, 16 runs, 4,000 epochs |
-| Constraints | $\mu(0) = 0$ and $\mathrm{ellipse}(0) = 1$ — both physics, no shape prior |
-| mean $\lvert\Delta\mu(s)\rvert$ | **0.005** |
-| mean $\lvert\Delta\,\mathrm{ellipse}(n)\rvert$ | **0.004** |
-| Recovered peak | $(0.128,\ 0.891)$ — true $(0.127,\ 0.900)$ |
+| speed $v$ | 0.15 m/s |
+| wheel speed $\omega$ | 0.3 rad/s (0.09 m/s at the tyre) |
+| line pressure $p$ | 1 bar |
+| lateral acceleration $a_y$ | 0.15 m/s² |
 
-0.005 beats both 1D nets, but not like-for-like: this net sees strictly more, and a curve observed at several derating levels is better determined than one observed at a single level. The fair reading is that the lateral channel pays for itself, not that free-form beats grey-box.
+`WheelPINN` learns $\mu(s)$ and $\ell(a_y)$ with no formula for either, plus the brake gain $K_b$, by asking both equations to hold:
 
-**What makes it identifiable.** Many (shape, scale) splits fit the residual equally well, so something has to choose. Three seeds per row:
+$$\mathcal L = w_c\,\overline{\big(\dot v + g\mu\ell + K v^2\big)^2} + w_w\,\overline{\Big(\tfrac{I\dot\omega + K_b p}{mR} - g\mu\ell\Big)^2} + 2\,\mu(0)^2 + 50\,(\ell(0)-1)^2$$
 
-| ablation | mean $\lvert\Delta\mu\rvert$ | recovered peak |
-|---|---:|---|
-| **as shipped** | **0.005** | 0.128 ✓ |
-| anchor weight 50 → 2 | 0.194 | grid edge |
-| data never straight ($n \geq 0.35$) | 0.208 | grid edge |
-| $n$ tied rigidly to $s$ (collinear) | 0.124 | grid edge |
-| concavity prior on | 0.062 | grid edge |
-| ramp-up-only runs (corr 0.70) | 0.004 | 0.125 ✓ |
+Derivatives come from a Kalman smoother on each channel; $w_c$ and $w_w$ are set from each equation's own residual variance. Slip is $1 - R\omega/v$ from the smoothed channels, with $R$ calibrated from the moments the wheel rolls free. Calibration is 24 braking runs: half sweep slip through the peak, half hold pressure below the limit with lags of 0.02–0.3 s, two thirds of them while cornering.
 
-- **$\mathrm{ellipse}(0) = 1$ has to bind in the loss *and* in the data.** At weight 2 the optimiser pays the penalty, settles at $\mathrm{ellipse}(0) \approx 0.83$ and fits the product to 0.011 with the wrong factors. With no near-straight samples, the anchor constrains a point the data never visits. Training longer rescues neither: 8,000 epochs reaches $\mathrm{ellipse}(0) \approx 0.98$ and still recovers the wrong curve.
-- **A prediction that was wrong.** I expected coverage of the $(s,n)$ plane to be the binding constraint. It is not: ramp-up-only data with $\mathrm{corr}(s,n) = 0.70$ recovers the split to 0.004. Only *exact* collinearity breaks it.
-- **Operationally,** you cannot calibrate combined-slip tire capacity from cornering data alone. A fleet that only brakes mid-corner yields data its own residual fits perfectly and a tire curve wrong by 0.2 in μ, with no diagnostic that anything is off. Straight-line braking events fix the scale.
+![One network, two tyres](../results/wheel_pinn.png)
 
-This is a lumped derating of the whole curve by one scalar, not the combined-slip Pacejka $(\kappa, \alpha)$ force surface with the $G_{x\alpha}$ / $G_{y\kappa}$ weighting functions of Pacejka (2002) §4.3.2.
+*Five seeds are drawn per tyre in the first two panels. Right: worst error over four cornering levels and five seeds.*
 
----
+**Two tyres.** The textbook tyre is the Pacejka formula with a friction circle, the form the grey-box fit assumes. The off-formula tyre is Burckhardt's published wet-asphalt curve with a squarer cornering limit ($\ell = (1-(a_y/6.8)^3)^{1/3}$). That cornering limit is my own choice, made to fall outside the circle.
 
-## 4. Model mismatch: which method, when?
+| | textbook | off-formula |
+|---|---:|---:|
+| mean error in $\mu(s)$ | **0.005** | **0.005** |
+| mean error in $\ell(a_y)$ | **0.003** | **0.004** |
+| $K_b$ (true 40.0 N m/bar) | 39.7 | 39.7 |
 
-Ground truth comes from the **full** Pacejka slip-aware model, corrupted with one unmodeled effect at a time: road grade, headwind, brake-force ramp (time-varying $\mu_{\text{eff}}$) and sustained cornering (friction-ellipse derating). Each estimator runs its own, often incorrect, inverse model on the noisy trace, and its *predicted* trajectory is scored against clean ground truth. This is not a leaderboard; it is the operating envelope of each method. Read it with the information caveat in [Scope](#scope).
+**Ablations and stress** (textbook tyre, mean of five seeds):
 
-![Mismatch heatmap](../results/mismatch_heatmap.png)
+| case | $\mu$ error | $\ell$ error | peak slip (true 0.127) | $K_b$ |
+|---|---:|---:|---:|---:|
+| **as shipped** | **0.005** | **0.003** | 0.129 | 39.7 |
+| $\ell(0)=1$ weighted 2 instead of 50 | 0.231 | 0.212 | 0.342 | 40.1 |
+| $\ell(0)=1$ removed | 0.233 | 0.221 | 0.333 | 39.6 |
+| never brakes straight | 0.191 | 0.143 | 0.304 | 39.6 |
+| no cornering input | 0.049 | 0.119 | 0.166 | 39.1 |
+| no wheel equation | 0.004 | 0.003 | 0.129 | not learned |
+| 6 runs instead of 24 | 0.007 | 0.005 | 0.132 | 39.7 |
+| sensor noise ×2 | 0.013 | 0.006 | 0.128 | 39.3 |
+| sensor noise ×4 | 0.035 | 0.013 | 0.134 | 38.3 |
+| wheel radius reported 1 % wrong | 0.005 | 0.003 | 0.129 | 39.7 |
+| pressure channel 30 ms late | 0.006 | 0.004 | 0.134 | 39.9 |
 
-### 4a. Worst-case mismatch (RMSE / $v_0$, %)
+- **$\ell(0)=1$ has to bind in the loss and in the data.** Only the product $\mu\ell$ is observed, so one scale is free. Weaken the constraint, or never brake in a straight line (four of five seeds fail), and the factors come out wrong by 0.2 while the data still fit.
+- **The wheel equation does not improve the tyre curve.** The car equation already determines it. What the wheel equation adds is $K_b$, and with it the pressure at which the wheels lock (§4a) and a filter that notices a faded pad (§4b).
+- **Noise is the limit.** Slip is the ratio of two noisy speeds, so errors grow with noise: 0.005, 0.013, 0.035 at ×1, ×2, ×4.
 
-| Method | grade (0 – 0.12 rad) | headwind (0 – 15 m/s) | brake ramp (τ ≤ 0.8 s) | cornering (n ≤ 0.75) | mean |
-|---|---:|---:|---:|---:|---:|
-| **Batch (SciPy)** | 0.8 % | 1.0 % | **1.6 %** | 0.5 % | **0.6 %** |
-| EKF | 2.8 % | 2.9 % | 16.9 % | 1.8 % | 3.1 % |
-| NN (FrictionNet) | 4.8 % | 2.4 % | 21.3 % | 3.0 % | 4.6 % |
-| PINN (1D, function-free) | 6.4 % | 1.7 % | 17.9 % | 20.0 % | 4.8 % |
-| **PINN-B (brake-aware, 2D)** | 6.9 % | 2.3 % | **3.1 %** | 19.4 % | 3.5 % |
-| **PINN-C (cornering-aware, 2D)** | 6.2 % | 1.5 % | 18.2 % | **1.9 %** | 3.1 % |
+## 4. Held-out comparison on equal information
 
-Each cell is the **worst** RMSE over that effect's five-point sweep; for nine of the 24 it comes from a lighter setting, including both 2-D headlines (PINN-B at τ = 0.15 s, PINN-C at n = 0.40). The heatmap plots the heaviest setting only, so the two differ in places. The mean is over each method's 20 sweep runs.
+Every model is calibrated on the same noisy logs and judged on runs it never saw. Five calibration seeds, two tyres. All numbers are in [`results/wheel_study.json`](../results/wheel_study.json).
 
-![Per-method degradation curves](../results/mismatch_per_method.png)
+### 4a. Predicting a stop
 
-### 4b. Brake-ramp degradation — the headline
+From 30 to 10 m/s under a slip controller at $a_y$ = 0, 2, 4 and 5.5 m/s², predicted from the calibrated model alone, and the line pressure at which the wheels lock. Mean and worst absolute error, %:
 
-The brake ramp models lag in building brake force, $F_{\text{brake}}(t) \propto 1 - e^{-t/\tau}$; at $\tau = 0.8$ s the brakes reach only ~50 % force at $t = 0.55$ s. A constant-μ estimator reads the first second as a low-friction surface, and a slip-only PINN cannot represent a force that depends on time independently of slip.
+| Model | stop, textbook | stop, off-formula | lock pressure, textbook | lock pressure, off-formula |
+|---|---:|---:|---:|---:|
+| One friction value | 7.0 / 12.7 | 6.5 / 17.6 | 9.0 / 14.7 | 8.4 / 22.9 |
+| Friction circle | 6.1 / 12.2 | 4.6 / 10.3 | 9.0 / 13.7 | 5.6 / 10.9 |
+| Pacejka formula | 0.8 / 1.5 | 3.6 / 7.5 | 0.3 / 1.0 | 3.8 / 7.8 |
+| Pacejka formula, free cornering limit | 0.9 / 1.2 | 2.6 / 3.2 | 0.4 / 0.8 | 1.7 / 2.6 |
+| PINN without cornering | 6.5 / 15.8 | 6.4 / 19.0 | 10.3 / 28.7 | 9.1 / 29.1 |
+| **PINN** | **0.4 / 0.9** | **0.3 / 1.4** | **0.4 / 0.9** | **0.7 / 2.1** |
 
-![Brake-ramp degradation](../results/mismatch_brake_curve.png)
+On the tyre whose formula it knows, the Pacejka fit is about as good as the network. Off that formula it is wrong by up to 7.5 %, and still 3.2 % when its cornering limit is freed; the network stays within 1.4 %. The formula is fitted from four starting points with each equation weighted by its own noise, as the network is. Fitted without the weighting it does slightly better in the worst case (1.2 % and 7.5 %; 1.1 % and 3.0 % freed), which changes no conclusion. Cornering levels stay inside the calibrated range (7 and 6 m/s²).
 
-| τ (s) | Batch | EKF | NN | PINN | **PINN-B** | PINN-C |
-|---:|---:|---:|---:|---:|---:|---:|
-| 0.01 (normal brakes) | 0.7 % | 1.2 % | 3.0 % | 0.4 % | 0.6 % | 0.4 % |
-| 0.15 (cold pads) | 0.5 % | 3.4 % | 3.4 % | 0.5 % | **3.1 %** | 0.6 % |
-| 0.30 (worn hydraulics) | 1.2 % | 5.5 % | 14.9 % | 5.5 % | **1.5 %** | 5.7 % |
-| 0.50 (serious fault) | 1.5 % | 12.9 % | 19.4 % | 11.1 % | **0.5 %** | 11.3 % |
-| **0.80 (near-failure)** | **1.6 %** | **16.9 %** | **21.3 %** | **17.9 %** | **0.6 %** | 18.2 % |
+### 4b. Grip in use, live
 
-**PINN-B** factorises $\mu_{\text{eff}}(s, p) = \mu_\theta(s) \cdot \mathrm{ramp}_\theta(p)$, with $p \in [0,1]$ normalised brake pressure. It is the only online method that does not degrade: it *improves* as the ramp lengthens, ending at 0.6 % where every other online method is between 17 % and 21 %, below even the offline batch fit. Underneath that trajectory score it recovers $\mu(s)$ to 0.013 and the ramp to 0.049.
+Four filters see the same four sensors and start from the same first readings. Each one's process noise was tuned by grid search on separate runs (`holdout.tune_filters`), on the textbook tyre. Error is the RMSE of the friction coefficient in use, mean of five calibrations × five noise draws:
 
-The 0.6 % is a best case with a noiseless, perfectly aligned pressure trace. The defensible claim is the narrow one: **adding the brake-pressure channel fixes brake-lag mismatch, and brake pressure is a real signal already on the CAN bus.**
+| Effect (textbook tyre) | Speed only | Wheel torque | Pacejka formula | PINN |
+|---|---:|---:|---:|---:|
+| Nothing unusual | 0.111 | 0.036 | **0.015** | 0.018 |
+| Hill, 0.08 rad | 0.127 | 0.059 | **0.014** | 0.015 |
+| Headwind, 12 m/s | 0.109 | 0.036 | **0.016** | 0.019 |
+| Slow brakes, 0.5 s | 0.060 | 0.020 | **0.012** | 0.015 |
+| Cornering, 5 m/s² | 0.089 | 0.029 | 0.017 | **0.016** |
+| Slow brakes + cornering | 0.055 | 0.019 | **0.015** | **0.015** |
+| Faded pads, −20 % | 0.098 | 0.055 | **0.014** | 0.018 |
 
-![Brake-aware PINN recovery](../results/pinn_brake_recovery.png)
+| Effect (off-formula tyre) | Speed only | Wheel torque | Pacejka formula | PINN |
+|---|---:|---:|---:|---:|
+| Nothing unusual | 0.097 | 0.031 | 0.020 | **0.016** |
+| Hill, 0.08 rad | 0.117 | 0.057 | 0.021 | **0.014** |
+| Headwind, 12 m/s | 0.095 | 0.032 | 0.018 | **0.017** |
+| Slow brakes, 0.5 s | 0.056 | 0.019 | **0.014** | **0.014** |
+| Cornering, 5 m/s² | 0.081 | 0.026 | 0.034 | **0.018** |
+| Slow brakes + cornering | 0.054 | 0.019 | 0.028 | **0.017** |
+| Faded pads, −20 % | 0.086 | 0.054 | 0.020 | **0.016** |
 
-### 4c. Cornering degradation — and why an extra channel is not general robustness
+- **Speed only** has the same two states as the EKF of §5, retuned: speed in, random-walk friction. It ignores three of the four sensors.
+- **Wheel torque** adds wheel speed and pressure with no tyre model: friction from the torque balance, brake gain allowed to drift.
+- **Pacejka formula** and **PINN** put the calibrated tyre inside the filter, with two more states: an unknown deceleration (hill, wind) and the brake gain, which is how a faded pad shows itself (`tests/test_wheel.py` requires it within 5 %).
 
-| n = a_y / (gD) | Batch | EKF | NN | PINN | PINN-B | **PINN-C** |
-|---:|---:|---:|---:|---:|---:|---:|
-| 0.00 (straight) | 0.1 % | 1.4 % | 0.4 % | 1.8 % | 2.4 % | 1.6 % |
-| 0.20 | 0.5 % | 1.5 % | 2.5 % | 0.7 % | 0.2 % | 0.1 % |
-| 0.40 | 0.2 % | 1.0 % | 1.4 % | 2.8 % | 2.3 % | 1.9 % |
-| 0.60 | 0.5 % | 1.2 % | 2.1 % | 11.4 % | 10.9 % | **0.2 %** |
-| **0.75 (hard cornering)** | 0.5 % | 1.8 % | 3.0 % | **20.0 %** | **19.4 %** | **1.2 %** |
-
-**The slip-only PINNs are the worst methods here.** Sustained cornering is a *constant multiplicative* derating, which Batch and the EKF fold into their free μ: biased parameter, accurate trajectory. $\mu_\theta(s)$ is pinned by the slip input and has nowhere to put a force that does not depend on slip. Committing to more physics costs the slack to absorb physics you did not model.
-
-**An extra channel buys robustness to that effect, not robustness in general.** PINN-B is still 19.4 % under cornering; PINN-C is still 18.2 % under the brake ramp. Instrumenting the effect you care about fixes that effect and nothing else, which is an argument about sensor selection rather than estimator sophistication.
-
-### 4d. How to read this map
-
-- **Offline parameter ID → Batch.** Its free $k_{\text{drag}}$ absorbs structural error, so it stays near the noise floor everywhere. That is partly one more degree of freedom than the online methods; handing the EKF the same parameter does not close the gap ([Roadmap](ROADMAP.md)).
-- **Online state tracking → EKF.** Folds unmodeled *constant* forces into μ (2.8 % under grade, 2.9 % under headwind). Its weakness is time-varying friction, 16.9 %.
-- **MLP → the control condition.** Trained on constant-μ, Euler-integrated data and tested on Pacejka RK4 truth: a distribution-shift demonstration, not a fair competitor.
-- **Tire-curve recovery → PINN.** Best at recovering $\mu(s)$ itself (§3a), but worse on road grade (6.4 %) than every constant-μ method and the worst on cornering (20.0 %).
-- **Time-varying friction → PINN-B; combined slip → PINN-C.** The right second input takes worst-case brake-ramp error from 16.9 % (EKF) to 3.1 %, and worst-case cornering error from 20.0 % (PINN) to 1.9 %.
+The formula leads the network by up to 0.004 on its own tyre, and the network is marginally ahead in cornering. The network wins or ties every row on the other one. A tyre model of either kind beats the torque balance everywhere on the textbook tyre; on the off-formula tyre the Pacejka filter loses to the torque balance in both cornering rows.
 
 ---
 
@@ -287,7 +286,7 @@ Slip ratio $s = (R\omega - v)/v$. Two friction models are implemented in [`src/p
 - `mu_exponential(s, μ_max, C)` — saturating ablation, $\mu(s) = \mu_{\max}(1 - e^{-Cs})$. Monotone, no peak.
 - `mu_pacejka(s, B, C, D, E)` — **default ground truth**. Pacejka 1989 magic formula, rises → peak → falls.
 
-Wheel rotational dynamics are an order of magnitude stiffer than the vehicle's translational dynamics and would force a sub-millisecond integrator, so they are not simulated: the slip profile an ABS controller would produce is a caller-supplied schedule instead (see [Scope](#scope)).
+§3a and §3b use a slip schedule. §3c and §4 simulate the wheel in [`src/physics/braking.py`](../src/physics/braking.py): RK4 at 0.5 ms, logged at 100 Hz, stopping at 3 m/s because slip is ill-defined near standstill. [`tests/test_wheel.py`](../tests/test_wheel.py) checks the energy balance, the torque balance, lock-up on either side of the limit and step-size convergence.
 
 ### Numerical integration
 
@@ -301,7 +300,7 @@ Given observed $v_{\text{obs}}(t)$, recover $\theta = \{\mu \text{ or } (B,C,D,E
 
 $$\mathcal{L}(\theta) \;=\; \sum_t \big(v_{\text{obs}}(t) - v_{\text{sim}}(t, \theta)\big)^2$$
 
-via Nelder-Mead (Batch), joint state-parameter EKF, FrictionNet, MuNet, MuNet2D, or PacejkaNet.
+via Nelder-Mead (Batch), joint state-parameter EKF, FrictionNet, MuNet or PacejkaNet. `WheelPINN` (§3c) solves the two-equation version.
 
 For the EKF the state is $x = [v, \mu]^T$ with μ modelled as a random walk. Only velocity is observed, so $H = [1, 0]$, the innovation covariance $S = P_{00} + R$ is a scalar, and no matrix inverse appears anywhere in the filter; the C++ port specialises identically. μ is observable not from the measurement directly but through the off-diagonal $P_{10}$ that the propagation step builds up via the $-g\,dt$ Jacobian entry, coupling μ to the velocity residual.
 
@@ -309,13 +308,13 @@ For the EKF the state is $x = [v, \mu]^T$ with μ modelled as a random walk. Onl
 
 ## Reproducibility
 
-`python reproduce.py --all` regenerates every figure from seeded inputs and re-bakes the C++ weights header, so `tools/parity_check.py` stays valid. It asserts nothing, so the guarantees live in CI:
+`python reproduce.py --all` regenerates every estimation figure from seeded inputs (about 6 minutes for the wheel study on a 10-core M5) and re-bakes the C++ weights header, so `tools/parity_check.py` stays valid. It asserts nothing, so the guarantees live in CI:
 
 | job | what it catches |
 |---|---|
 | `test` | ordinary unit regressions, on 3.11 and 3.12 |
 | `regression-guards` | `pytest -m slow`, including the invariant that keeps [C1](CORRECTIONS.md#c1--a-75-drag-coefficient-inconsistency-between-the-two-forward-models) from recurring. `pytest.ini` deselects slow tests by default, so it needs its own job |
 | `cpp-parity` | a stale `pinn_weights.h` against the committed model, any Python ↔ C++ divergence, and any allocator linked into the footprint binary |
-| `reproduce` | the end-to-end pipeline still runs |
+| `reproduce` | the end-to-end pipeline still runs, one seed per wheel study (`--all --quick`) |
 
 Latency and binary-size figures are host-dependent and labelled with the machine that produced them; both sides of every benchmark pair are archived under [`benchmarks/`](../benchmarks/).

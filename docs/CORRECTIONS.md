@@ -1,6 +1,6 @@
 # Corrections
 
-Every defect that moved, or could have moved, a published number in this repo, with what it moved and how it was found. Section numbers (§) refer to [RESULTS.md](RESULTS.md).
+Every defect that moved, or could have moved, a published number in this repo, with what it moved and how it was found. Section numbers (§) refer to [RESULTS.md](RESULTS.md); in C1–C7, §3c, §4 and the PINN-B and PINN-C networks are the ones C8 replaced, kept in the `archive-v1` tag.
 
 | | what was wrong | what it moved |
 |---|---|---|
@@ -11,6 +11,7 @@ Every defect that moved, or could have moved, a published number in this repo, w
 | [C5](#c5--two-latent-traps-found-by-audit-closed-before-either-fired) | RK4 at 1st order on time-varying μ; Pacejka defaults for a different tire | No published number; both closed with tests |
 | [C6](#c6--a-shape-prior-that-was-standing-in-for-an-under-weighted-anchor) | A shape prior standing in for an under-weighted anchor | PINN-B mean \|Δμ(s)\| 0.045 → 0.015, worst brake-ramp RMSE 4.4 % → 3.1 % |
 | [C7](#c7--two-inspection-fixes-that-moved-published-numbers) | Inspection fixes (smoother, RNG) shipped without re-running the pipeline | Small shifts across §1, §3 and §4; §4a headers relabelled |
+| [C8](#c8--the-mismatch-study-answered-the-wrong-question) | Pressure scaled friction at a given slip; PINN inputs built from the truth; PINNs not estimating from the run; scores set by a noisy start | PINN-B, PINN-C and the mismatch study replaced by one network and a held-out comparison |
 
 An audit in August 2026 found three defects in the results (C1-C3) and one test that held the first of them in place (C4). A second pass in September 2026 found two latent traps that had not yet fired (C5), one shape prior standing in for a mis-weighted constraint (C6), and that the tooling written to prevent C1 and C2 from recurring was not actually wired into CI — see [Reproducibility](RESULTS.md#reproducibility) for what runs now. A formal inspection later that month closed eight minor defects, two of which moved published numbers without the pipeline being re-run (C7). All are fixed; each has a dedicated commit with the full analysis. They are documented here rather than quietly patched, because two of the first three were invisible in the outputs, the third was actively protected by a passing test, and the last two had no symptom at all.
 
@@ -208,6 +209,20 @@ over the sweep, and the mean is over each method's 20 sweep runs. Nine of the 24
 including both 2-D headlines: PINN-B's brake-ramp worst is at τ = 0.15 s, and PINN-C's cornering
 worst is at n = 0.40. No number was wrong; the labels were, and they now say what
 the cells measure.
+
+## C8 — The mismatch study answered the wrong question
+
+Found in November 2026 while merging the brake-aware and cornering-aware networks into one.
+
+**Pressure does not change the tyre.** The study modelled slow brakes as $\mu_{\text{eff}}(t) = \mu(s)\,(1 - e^{-t/\tau})$ with slip on a fixed schedule. A tyre makes the same force at a given slip however the pressure arrived; slow brakes delay the *slip*. With slip measured, a slip-only network has nothing to correct, so the headline (PINN-B 3.1 % against 17.9 %) came from the simulator, not from the sensor.
+
+**The networks were handed the answer.** PINN-B's pressure input was exactly the factor $1 - e^{-t/\tau}$ used to make the truth, and PINN-C's lateral input was normalised by the tyre's true peak friction. Both were noiseless, as was slip.
+
+**The PINNs estimated nothing from the run.** They were trained beforehand on the same tyre and rolled forward from one speed reading, while batch, EKF and MLP fitted the run being scored.
+
+**The scores were mostly a noisy start.** That one reading carries the sensor's noise. At the two settings behind the headlines it was off by 0.67 m/s (τ = 0.15 s) and 0.52 m/s (n = 0.40). From the exact speed, the worst cases are 1.3 % and 0.6 % rather than 3.1 % and 1.9 %.
+
+**The fix.** The wheel is simulated, pressure acts through its torque, slip is worked out from noisy wheel speed and speed, lateral acceleration is used in m/s², and every model is calibrated on the same logs and tested on runs it has not seen (§3c, §4). PINN-B, PINN-C, their datasets and the mismatch study are removed. The result that survives in kind: a product of two factors needs one exact anchor that binds in both the loss and the data.
 
 ---
 

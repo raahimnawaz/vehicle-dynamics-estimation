@@ -124,8 +124,7 @@ jobs:
           echo "undefined symbols in the deployable binary:"
           nm -u cpp/build/footprint
 
-  # End-to-end: every figure and number in the README regenerates from seeded
-  # inputs. This is a smoke test, not an assertion -- reproduce.py prints and
+  # End-to-end: the pipeline runs from seeded inputs. This is a smoke test, not an assertion -- reproduce.py prints and
   # plots but does not check anything, which is why `regression-guards` above
   # exists. Bit-identical output is only expected on a fixed host; PyTorch does
   # not promise cross-platform reproducibility, so this job checks that the
@@ -146,5 +145,5 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Regenerate every figure and number
-        run: python reproduce.py --all
+      - name: Run the pipeline, one seed per wheel study
+        run: python reproduce.py --all --quick

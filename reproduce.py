@@ -3,7 +3,9 @@
 Usage:
     python reproduce.py            # synthetic benchmark only
     python reproduce.py --real     # also run real-telemetry pipeline
+    python reproduce.py --wheel    # the single PINN: recovery, ablations, held-out tests
     python reproduce.py --all      # everything
+    python reproduce.py --all --quick   # one seed per study; does not overwrite results
 
 Outputs land in results/. Synthetic runs are seeded so numbers match the README.
 """
@@ -11,6 +13,7 @@ Outputs land in results/. Synthetic runs are seeded so numbers match the README.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
@@ -26,30 +29,23 @@ from src.estimation.optimize import estimate
 from src.ml.pinn import (
     PacejkaNet,
     evaluate_curve,
-    evaluate_curve_2d,
-    evaluate_curve_combined,
     evaluate_pacejka_curve,
     generate_dataset,
-    generate_dataset_braking,
-    generate_dataset_combined,
     train_pacejka,
     train_pinn,
-    train_pinn_2d,
-    train_pinn_combined,
 )
 from src.ml.train import FrictionNet
 from src.physics.wheel import (
     DEFAULTS,
     K_DRAG,
     PACEJKA_DRY,
-    friction_ellipse,
     mu_pacejka,
     pacejka_peak,
 )
 DEFAULTS_K = DEFAULTS["k"]
 DEFAULTS_M = DEFAULTS["m"]
 from src.scenarios.adversarial import biased_sensor, clean_sensor, dropout_sensor, mu_step
-from src.scenarios.mismatch import EFFECTS, run_sweep
+from src.scenarios import wheel_study
 from src.scenarios.runner import run_scenario
 from src.simulation.realism import add_noise
 from src.simulation.run_sim import simulate
@@ -224,7 +220,6 @@ def run_adversarial() -> None:
     print(f"  wrote = {out}")
 
 
-
 def _export_pinn_weights_to_cpp() -> None:
     """Regenerate `cpp/include/vd/pinn_weights.h` from `models/pinn_mu.pth`.
 
@@ -257,7 +252,7 @@ def run_pinn(seed: int = 0, epochs: int = 6000) -> None:
         interior peak (mean |dmu| ~ 0.013).
       * PacejkaNet is a 4-scalar parametric fit; it nails the curve.
 
-    See README section 3a: what used to read here as "the cost of being
+    See docs/RESULTS.md section 3a: what used to read here as "the cost of being
     function-free" was mostly the cost of a concavity prior that penalised the
     true curve. `pinn_loss` now defaults to `lam_concave = 0.0`.
     """
@@ -385,374 +380,129 @@ def run_pinn(seed: int = 0, epochs: int = 6000) -> None:
     _export_pinn_weights_to_cpp()
 
 
-def run_pinn_brake(seed: int = 0, epochs: int = 5000) -> None:
-    """Train the 2D PINN that factorises mu_eff(s, p) = mu(s) * ramp(p)."""
-    ds, meta = generate_dataset_braking(n_runs=12, t_final=4.0, seed=seed)
-    print("=== PINN (2D, brake-aware): factorising mu(s)*ramp(p) ===")
-    print(f"  ground truth   = Pacejka * (1 - exp(-t/tau)), tau ~ U{meta['tau_range']}")
-    print(f"  samples        = {meta['n_samples']}")
+INK, MUTED, GRID, SURFACE = "#e8e6e3", "#a8a6a0", "#33322f", "#0b0b0b"
+TYRE_COLOUR = {"textbook": "#3987e5", "off-formula": "#d95926"}
 
-    net, history = train_pinn_2d(ds, epochs=epochs, seed=seed)
-    s, mu_hat, ramp_hat = evaluate_curve_2d(net, s_max=0.3)
-    mu_truth = mu_pacejka(s, **PACEJKA_DRY)
-    # ramp(p) = p (identity) is the "ground truth" because the true model is
-    # mu_eff = mu(s) * pressure_factor with pressure_factor in [0,1].
-    p = np.linspace(0.0, 1.0, len(ramp_hat))
-    ramp_err = float(np.mean(np.abs(ramp_hat - p)))
 
-    in_range = (s >= 0.02) & (s <= 0.3)
-    mu_err = float(np.mean(np.abs(mu_hat[in_range] - mu_truth[in_range])))
+def _style(ax, title, xlabel, ylabel=None):
+    ax.set_facecolor(SURFACE)
+    ax.set_title(title, color=INK, fontsize=12, loc="left")
+    ax.set_xlabel(xlabel, color=MUTED)
+    if ylabel:
+        ax.set_ylabel(ylabel, color=MUTED)
+    ax.tick_params(colors=MUTED, length=0)
+    ax.grid(color=GRID, linewidth=0.6)
+    ax.set_axisbelow(True)
+    for s in ax.spines.values():
+        s.set_visible(False)
 
-    fig, axes = plt.subplots(1, 3, figsize=(16, 4.5))
+
+def _summary(held: list[dict]) -> dict:
+    out = {}
+    for tyre in wheel_study.TYRES:
+        rows = [r for r in held if r["tyre"] == tyre]
+        models = {}
+        for m in rows[0]["errors"]:
+            stop = np.array([[abs(x[0]) for x in r["stopping"][m].values()] for r in rows])
+            lock = np.array([[abs(x[1]) for x in r["stopping"][m].values()] for r in rows])
+            models[m] = {**{k: float(np.mean([r["errors"][m][k] for r in rows])) for k in ("mu", "lat", "kb")},
+                         "stop_mean": float(stop.mean()), "stop_worst": float(stop.max()),
+                         "lock_mean": float(lock.mean()), "lock_worst": float(lock.max())}
+        tracking = {e: {k: float(np.mean([r["tracking"][e][k] for r in rows])) for k in rows[0]["tracking"][e]}
+                    for e in rows[0]["tracking"]}
+        out[tyre] = {"models": models, "tracking": tracking}
+    return out
+
+
+def _wheel_figures(held, summary):
+    from src.scenarios import holdout as H
+    from src.ml.wheel_pinn import WheelPINN
     plt.style.use("dark_background")
-    fig.patch.set_facecolor("#0b0b0b")
-    for ax in axes:
-        ax.set_facecolor("#0b0b0b")
-        ax.grid(alpha=0.2)
-
-    axes[0].plot(s, mu_truth, color="#FFD166", linewidth=2.5, linestyle="--",
-                 label="Pacejka truth")
-    axes[0].plot(s, mu_hat, color="#00FF85", linewidth=2.5,
-                 label="PINN-B mu_theta(s)")
-    axes[0].set_xlabel("slip ratio s")
-    axes[0].set_ylabel("mu")
-    axes[0].set_title("Recovered tire curve (factor 1)")
-    axes[0].legend(facecolor="#111", edgecolor="white", fontsize=8)
-
-    axes[1].plot(p, p, color="#FFD166", linewidth=2.5, linestyle="--",
-                 label="Ground truth ramp(p) = p")
-    axes[1].plot(p, ramp_hat, color="#FF6B9D", linewidth=2.5,
-                 label="PINN-B ramp_theta(p)")
-    axes[1].set_xlabel("normalised brake pressure p")
-    axes[1].set_ylabel("ramp(p)")
-    axes[1].set_title("Recovered brake-force factor (factor 2)")
-    axes[1].legend(facecolor="#111", edgecolor="white", fontsize=8)
-
-    axes[2].plot(np.arange(len(history)) * 200, history, color="#00E5FF", linewidth=2)
-    axes[2].set_yscale("log")
-    axes[2].set_xlabel("epoch")
-    axes[2].set_ylabel("loss")
-    axes[2].set_title("Training")
-
-    plt.tight_layout()
-    out = os.path.join(RESULTS, "pinn_brake_recovery.png")
-    plt.savefig(out, dpi=200, bbox_inches="tight")
+    fig = plt.figure(figsize=(17, 4.8))
+    axes = [fig.add_axes(r) for r in ([0.045, 0.13, 0.245, 0.77], [0.345, 0.13, 0.245, 0.77], [0.755, 0.13, 0.235, 0.77])]
+    fig.patch.set_facecolor(SURFACE)
+    for name, tyre in wheel_study.TYRES.items():
+        nets = []
+        for r in (r for r in held if r["tyre"] == name):
+            net = WheelPINN()
+            net.load_state_dict(r["state"])
+            nets.append(H.from_net(net, "PINN").tyre)
+        c = TYRE_COLOUR[name]
+        s, a = np.linspace(0, 0.3, 200), np.linspace(0, wheel_study.ay_range(tyre), 200)
+        for ax, x, f in ((axes[0], s, "mu"), (axes[1], a, "lat")):
+            for j, n in enumerate(nets):
+                ax.plot(x, getattr(n, f)(x), color=c, linewidth=2 if j == 0 else 0.8,
+                        label=f"network, {name} tyre" if j == 0 else None)
+            ax.plot(x, getattr(tyre, f)(x), color=INK, linewidth=1.4, linestyle=(0, (4, 3)),
+                    label="truth" if name == "off-formula" else None)
+    _style(axes[0], "Tyre curve, from noisy sensors", "slip", "friction")
+    _style(axes[1], "Grip left while cornering", "lateral acceleration (m/s²)", "share of grip")
+    axes[0].set_ylim(0, 1)
+    axes[1].set_ylim(0, 1.05)
+    for ax in axes[:2]:
+        ax.legend(frameon=False, labelcolor=INK, fontsize=9, loc="lower right" if ax is axes[0] else "lower left")
+    names = list(summary["textbook"]["models"])
+    y = np.arange(len(names))[::-1]
+    for k, (tname, off) in enumerate((("textbook", 0.2), ("off-formula", -0.2))):
+        v = [summary[tname]["models"][n]["stop_worst"] for n in names]
+        axes[2].barh(y + off, v, height=0.36, color=TYRE_COLOUR[tname], label=f"{tname} tyre")
+        for yy, x in zip(y + off, v):
+            axes[2].text(x + 0.25, yy, f"{x:.1f}", color=INK, va="center", fontsize=8.5)
+    axes[2].set_yticks(y, [n.replace(", free", ",\nfree") for n in names])
+    _style(axes[2], "Stopping distance, worst error", "error (%)")
+    axes[2].grid(axis="y", visible=False)
+    axes[2].tick_params(axis="y", colors=INK)
+    axes[2].legend(frameon=False, labelcolor=INK, fontsize=9, loc="upper right", bbox_to_anchor=(1.0, 0.62))
+    fig.savefig(os.path.join(RESULTS, "wheel_pinn.png"), dpi=160, facecolor=SURFACE)
     plt.close(fig)
 
-    print(f"  mean |d_mu(s)|        = {mu_err:.3f}")
-    print(f"  mean |ramp(p) - p|    = {ramp_err:.3f}")
-    print(f"  wrote = {out}")
 
-    os.makedirs("models", exist_ok=True)
-    torch.save(net.state_dict(), os.path.join("models", "pinn_mu_2d.pth"))
-
-
-def run_pinn_combined(seed: int = 0, epochs: int = 4000) -> None:
-    """Train the 2D PINN that factorises mu_x(s, n) = mu(s) * ellipse(n).
-
-    Combined slip: the tire has one friction budget and force spent cornering
-    is not available for stopping. The network is given slip and normalised
-    lateral utilisation and has to split the product into a tire curve and a
-    derating factor, without being told that the true factor is sqrt(1 - n^2).
-
-    The figure carries the identifiability story, which is the point of this
-    section. Two ablations, both run below:
-
-      * ANCHOR REACHABILITY. ellipse(0) = 1 is exact physics and it is the
-        only thing fixing the (shape, scale) split. Starve the data of
-        near-straight samples and the anchor pins a point the data never
-        visits -- the residual still fits, the recovered curve is wrong.
-      * NO SHAPE PRIOR. Unlike the brake-ramp net, this one needs none: an
-        exactly-true constraint does what a plausible-but-false one could not.
-        Turning the concavity prior on makes it worse, which is C3 again.
-    """
-    ds, meta = generate_dataset_combined(n_runs=16, t_final=4.0, seed=seed)
-    print("=== PINN (2D, cornering-aware): factorising mu(s)*ellipse(n) ===")
-    print(f"  ground truth   = Pacejka * sqrt(1 - n^2), n in "
-          f"[{meta['n_range'][0]:.2f}, {meta['n_range'][1]:.2f}]")
-    print(f"  samples        = {meta['n_samples']}")
-
-    net, history = train_pinn_combined(ds, epochs=epochs, seed=seed)
-    s, mu_hat, n_grid, e_hat = evaluate_curve_combined(net, s_max=0.3)
-    mu_truth = mu_pacejka(s, **PACEJKA_DRY)
-    e_truth = friction_ellipse(n_grid)
-
-    lo, hi = meta["s_range"]
-    in_range = (s >= lo) & (s <= hi)
-    mu_err = float(np.mean(np.abs(mu_hat[in_range] - mu_truth[in_range])))
-    nlo, nhi = meta["n_range"]
-    n_in = (n_grid >= nlo) & (n_grid <= nhi)
-    e_err = float(np.mean(np.abs(e_hat[n_in] - e_truth[n_in])))
-    peak_i = int(np.argmax(mu_hat))
-
-    # Ablation: same everything, but the fleet never brakes in a straight line.
-    ds_star, meta_star = generate_dataset_combined(
-        n_runs=16, t_final=4.0, seed=seed, n_floor_range=(0.35, 0.50))
-    net_star, _ = train_pinn_combined(ds_star, epochs=epochs, seed=seed)
-    s2, mu_star, _, _ = evaluate_curve_combined(net_star, s_max=0.3)
-    lo2, hi2 = meta_star["s_range"]
-    in2 = (s2 >= lo2) & (s2 <= hi2)
-    mu_err_star = float(np.mean(np.abs(mu_star[in2] - mu_pacejka(s2, **PACEJKA_DRY)[in2])))
-
-    fig, axes = plt.subplots(1, 3, figsize=(16, 4.5))
-    plt.style.use("dark_background")
-    fig.patch.set_facecolor("#0b0b0b")
-    for ax in axes:
-        ax.set_facecolor("#0b0b0b")
-        ax.grid(alpha=0.2)
-
-    axes[0].plot(s, mu_truth, color="#FFD166", linewidth=2.5, linestyle="--",
-                 label="Pacejka truth")
-    axes[0].plot(s, mu_hat, color="#00FF85", linewidth=2.5,
-                 label=f"PINN-C mu_theta(s)  |d_mu|={mu_err:.3f}")
-    axes[0].plot(s2, mu_star, color="#FF5C5C", linewidth=2.0, linestyle=":",
-                 label=f"never straight   |d_mu|={mu_err_star:.3f}")
-    axes[0].set_xlabel("slip ratio s")
-    axes[0].set_ylabel("mu")
-    axes[0].set_title("Recovered tire curve (factor 1)")
-    axes[0].legend(facecolor="#111", edgecolor="white", fontsize=8)
-
-    axes[1].plot(n_grid, e_truth, color="#FFD166", linewidth=2.5, linestyle="--",
-                 label="truth  sqrt(1 - n^2)")
-    axes[1].plot(n_grid, e_hat, color="#FF6B9D", linewidth=2.5,
-                 label=f"PINN-C ellipse_theta(n)  |d_e|={e_err:.3f}")
-    axes[1].axvspan(nlo, nhi, color="#00E5FF", alpha=0.08, label="data support")
-    axes[1].set_xlabel("lateral utilisation n = a_y / (g D)")
-    axes[1].set_ylabel("longitudinal derating")
-    axes[1].set_title("Recovered friction ellipse (factor 2)")
-    axes[1].legend(facecolor="#111", edgecolor="white", fontsize=8)
-
-    axes[2].plot(np.arange(len(history)) * 200, history, color="#00E5FF", linewidth=2)
-    axes[2].set_yscale("log")
-    axes[2].set_xlabel("epoch")
-    axes[2].set_ylabel("loss")
-    axes[2].set_title("Training")
-
-    plt.tight_layout()
-    out = os.path.join(RESULTS, "pinn_combined_recovery.png")
-    plt.savefig(out, dpi=200, bbox_inches="tight")
-    plt.close(fig)
-
-    print(f"  mean |d_mu(s)|          = {mu_err:.3f}")
-    print(f"  mean |d_ellipse(n)|     = {e_err:.3f}")
-    print(f"  recovered peak          = ({s[peak_i]:.3f}, {mu_hat[peak_i]:.3f})  "
-          f"true ({pacejka_peak(**PACEJKA_DRY)[0]:.3f}, "
-          f"{pacejka_peak(**PACEJKA_DRY)[1]:.3f})")
-    print(f"  ablation, never straight: mean |d_mu(s)| = {mu_err_star:.3f}  "
-          f"(anchor in the loss, absent from the data)")
-    print(f"  wrote = {out}")
-
-    os.makedirs("models", exist_ok=True)
-    torch.save(net.state_dict(), os.path.join("models", "pinn_mu_combined.pth"))
-
-
-def run_mismatch() -> None:
-    """Model-mismatch sweep. Generates three figures:
-
-      * mismatch_per_method.png  -- per-method degradation curves
-      * mismatch_heatmap.png     -- worst-case heatmap
-      * mismatch_trajectories.png -- nominal vs heavy-mismatch trajectory overlay
-      * mismatch_brake_curve.png -- brake-ramp degradation (the headline plot
-                                    showing what fixing the PINN buys you)
-    """
-    cells = run_sweep()
-    methods = sorted({c.method for c in cells},
-                     key=lambda x: ["Batch", "EKF", "NN", "PINN",
-                                    "PINN-B", "PINN-C"].index(x.split()[0]))
-    effect_labels = {e.name: e.label for e in EFFECTS}
-    effect_order = [e.name for e in EFFECTS]
-
-    plt.style.use("dark_background")
-    colours = {"grade": "#FFD166", "headwind": "#00E5FF", "brake": "#FF6B9D",
-               "corner": "#B388FF"}
-    method_colours = {
-        "Batch (SciPy)":         "#00FF85",
-        "EKF":                   "#FFD166",
-        "NN (FrictionNet)":      "#FF3B3B",
-        "PINN":                  "#00E5FF",
-        "PINN-B (brake-aware)":  "#FF6B9D",
-        "PINN-C (cornering-aware)": "#B388FF",
-    }
-
-    # --- Panel 1: per-method degradation curves ----------------------------
-    fig1, axes = plt.subplots(1, len(methods), figsize=(3.5 * len(methods), 4.5),
-                              sharey=True)
-    if len(methods) == 1:
-        axes = [axes]
-    fig1.patch.set_facecolor("#0b0b0b")
-    for ax, method in zip(axes, methods):
-        ax.set_facecolor("#0b0b0b")
-        ax.grid(alpha=0.2)
-        for effect_name in effect_order:
-            effect_def = next(e for e in EFFECTS if e.name == effect_name)
-            rel = [c for c in cells if c.method == method and c.effect == effect_name]
-            rel.sort(key=lambda c: c.intensity)
-            i_max = max(effect_def.intensities)
-            xs = [(c.intensity / i_max) if i_max > 0 else 0 for c in rel]
-            ys = [c.rmse_norm * 100 for c in rel]
-            ax.plot(xs, ys, marker="o", linewidth=2,
-                    color=colours[effect_name], label=effect_labels[effect_name])
-        ax.set_title(method, fontsize=10)
-        ax.set_xlabel("normalised severity")
-        ax.set_xlim(-0.05, 1.05)
-        if ax is axes[0]:
-            ax.set_ylabel("trajectory RMSE / v0 (%)")
-            ax.legend(facecolor="#111", edgecolor="white", fontsize=7)
-    fig1.suptitle("Degradation under each unmodeled effect "
-                  "(x: 0 = lightest, 1 = heaviest)", color="white")
-    plt.tight_layout()
-
-    os.makedirs(RESULTS, exist_ok=True)
-    out1 = os.path.join(RESULTS, "mismatch_per_method.png")
-    fig1.savefig(out1, dpi=200, bbox_inches="tight", facecolor="#0b0b0b")
-    plt.close(fig1)
-
-    # --- Panel 2: heatmap at maximum mismatch intensity --------------------
-    fig2, ax = plt.subplots(figsize=(9, 5))
-    fig2.patch.set_facecolor("#0b0b0b")
-    ax.set_facecolor("#0b0b0b")
-
-    grid = np.zeros((len(methods), len(effect_order)))
-    for i, m in enumerate(methods):
-        for j, e in enumerate(effect_order):
-            relevant = [c for c in cells if c.method == m and c.effect == e]
-            high = max(relevant, key=lambda c: c.intensity)
-            grid[i, j] = high.rmse_norm * 100
-
-    im = ax.imshow(grid, cmap="magma", aspect="auto")
-    ax.set_xticks(range(len(effect_order)))
-    ax.set_xticklabels([effect_labels[e] for e in effect_order])
-    ax.set_yticks(range(len(methods)))
-    ax.set_yticklabels(methods)
-    for i in range(len(methods)):
-        for j in range(len(effect_order)):
-            ax.text(j, i, f"{grid[i, j]:.1f}%", ha="center", va="center",
-                    color="white" if grid[i, j] > grid.max() / 2 else "black",
-                    fontsize=11)
-    ax.set_title("Trajectory RMSE / v0 at maximum mismatch intensity")
-    cbar = fig2.colorbar(im, ax=ax)
-    cbar.ax.tick_params(colors="white")
-    out2 = os.path.join(RESULTS, "mismatch_heatmap.png")
-    plt.tight_layout()
-    fig2.savefig(out2, dpi=200, bbox_inches="tight", facecolor="#0b0b0b")
-    plt.close(fig2)
-
-    # --- Panel 3: trajectory overlay at nominal vs worst grade -------------
-    methods_for_overlay = [m for m in methods
-                           if m not in ("PINN-B (brake-aware)",
-                                        "PINN-C (cornering-aware)")]
-    fig3, axes = plt.subplots(len(methods_for_overlay), 2,
-                              figsize=(11, 2 * len(methods_for_overlay)),
-                              sharex=True)
-    fig3.patch.set_facecolor("#0b0b0b")
-
-    def first(method, effect, target_intensity):
-        return min((c for c in cells if c.method == method and c.effect == effect),
-                   key=lambda c: abs(c.intensity - target_intensity))
-
-    for row, method in enumerate(methods_for_overlay):
-        for col, (eff_name, intensity) in enumerate([("grade", 0.0), ("grade", 0.12)]):
-            ax = axes[row, col] if len(methods_for_overlay) > 1 else axes[col]
-            ax.set_facecolor("#0b0b0b")
-            ax.grid(alpha=0.2)
-            c = first(method, eff_name, intensity)
-            ax.scatter(c.t, c.v_obs, s=4, color="#FF3B3B", alpha=0.25, label="noisy obs")
-            ax.plot(c.t, c.v_truth, color="#00E5FF", linewidth=2, label="truth (Pacejka)")
-            ax.plot(c.t, c.v_pred, color="#00FF85", linewidth=2, linestyle="--",
-                    label=f"{method} (rmse={c.rmse:.2f})")
-            if col == 0:
-                ax.set_ylabel("v (m/s)")
-            if row == 0:
-                ax.set_title("nominal (grade=0)" if intensity == 0.0 else "grade = 0.12 rad")
-            if row == len(methods_for_overlay) - 1:
-                ax.set_xlabel("time (s)")
-            ax.legend(facecolor="#111", edgecolor="white", fontsize=7, loc="upper right")
-    out3 = os.path.join(RESULTS, "mismatch_trajectories.png")
-    plt.tight_layout()
-    fig3.savefig(out3, dpi=200, bbox_inches="tight", facecolor="#0b0b0b")
-    plt.close(fig3)
-
-    # --- Panel 4: brake-ramp degradation curve (the headline 'fix') --------
-    fig4, ax = plt.subplots(figsize=(9, 5))
-    fig4.patch.set_facecolor("#0b0b0b")
-    ax.set_facecolor("#0b0b0b")
-    ax.grid(alpha=0.2)
-
-    brake_intensities = [i for i in EFFECTS[2].intensities]
-    for method in methods:
-        rel = [c for c in cells if c.method == method and c.effect == "brake"]
-        rel.sort(key=lambda c: c.intensity)
-        xs = [c.intensity for c in rel]
-        ys = [c.rmse_norm * 100 for c in rel]
-        ax.plot(xs, ys, marker="o", linewidth=2,
-                color=method_colours.get(method, "#ffffff"), label=method)
-    ax.set_xlabel("brake-ramp tau (s)  -- larger = slower hydraulic response")
-    ax.set_ylabel("trajectory RMSE / v0  (%)")
-    ax.set_title("Brake-ramp degradation: PINN-B holds flat where the others blow up")
-    ax.legend(facecolor="#111", edgecolor="white", fontsize=9, loc="upper left")
-    out4 = os.path.join(RESULTS, "mismatch_brake_curve.png")
-    plt.tight_layout()
-    fig4.savefig(out4, dpi=200, bbox_inches="tight", facecolor="#0b0b0b")
-    plt.close(fig4)
-
-    print("=== Model-mismatch study ===")
-    for m in methods:
-        nominal = [c for c in cells if c.method == m and c.intensity in (0.0, 0.01)]
-        worst_m = [c for c in cells if c.method == m]
-        rmse_lo = float(np.mean([c.rmse for c in nominal]))
-        rmse_hi = float(np.max([c.rmse for c in worst_m]))
-        print(f"  {m:25s}  rmse(nominal)={rmse_lo:.2f}  rmse(worst)={rmse_hi:.2f}")
-
-    # Per-intensity brake table -- the numbers we cite in the README.
-    print("\n  --- Brake-ramp degradation table (RMSE / v0, %) ---")
-    header = "  tau (s)  " + "  ".join(f"{m:>22s}" for m in methods)
-    print(header)
-    for tau in brake_intensities:
-        row = f"  {tau:>7.2f}  "
-        for m in methods:
-            c = next((c for c in cells if c.method == m and c.effect == "brake"
-                      and abs(c.intensity - tau) < 1e-6), None)
-            row += f"  {c.rmse_norm * 100:>20.2f}%" if c else f"  {'-':>22s}"
-        print(row)
-
-    print(f"\n  wrote {out1}")
-    print(f"  wrote {out2}")
-    print(f"  wrote {out3}")
-    print(f"  wrote {out4}")
+def run_wheel(quick: bool = False) -> None:
+    """The single PINN: ablations, stress tests and the held-out comparison."""
+    print("=== One PINN: braking with wheel dynamics, cornering and pressure ===")
+    cases = wheel_study.run_cases((0,) if quick else (0, 1, 2, 3, 4))
+    for name, es in cases.items():
+        print(f"  {name:32s} mu {np.mean([e['mu'] for e in es]):.3f}  lat {np.mean([e['lat'] for e in es]):.3f}  "
+              f"peak {np.mean([e['peak_s'] for e in es]):.3f}  Kb {np.mean([e['kb'] for e in es]):.1f}")
+    held = wheel_study.run_held_out((0,) if quick else (0, 1, 2, 3, 4))
+    summary = _summary(held)
+    for tyre, s in summary.items():
+        print(f"  --- {tyre} tyre")
+        for m, e in s["models"].items():
+            print(f"  {m:38s} mu {e['mu']:.3f}  lat {e['lat']:.3f}  Kb {e['kb']:.1f}  stop {e['stop_mean']:.1f} / "
+                  f"{e['stop_worst']:.1f} %  lock {e['lock_mean']:.1f} / {e['lock_worst']:.1f} %")
+        for effect, row in s["tracking"].items():
+            print(f"  {effect:26s} " + "  ".join(f"{k} {v:.3f}" for k, v in row.items()))
+    if quick:
+        return
+    _wheel_figures(held, summary)
+    torch.save(next(r["state"] for r in held if r["tyre"] == "textbook" and r["seed"] == 0),
+               os.path.join("models", "wheel_pinn.pth"))
+    with open(os.path.join(RESULTS, "wheel_study.json"), "w") as f:
+        json.dump({"cases": cases, "held_out": summary,
+                   "runs": [{k: v for k, v in r.items() if k != "state"} for r in held]}, f, indent=1)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--real", action="store_true")
-    ap.add_argument("--adversarial", action="store_true")
-    ap.add_argument("--pinn", action="store_true")
-    ap.add_argument("--pinn-brake", action="store_true",
-                    help="train the 2D brake-aware PINN")
-    ap.add_argument("--pinn-combined", action="store_true",
-                    help="train the 2D cornering-aware PINN (combined slip)")
-    ap.add_argument("--mismatch", action="store_true")
+    for flag in ("real", "adversarial", "pinn", "wheel", "all"):
+        ap.add_argument(f"--{flag}", action="store_true")
+    ap.add_argument("--quick", action="store_true", help="one seed per wheel study")
     ap.add_argument("--synthetic-only", action="store_true")
-    ap.add_argument("--all", action="store_true")
     ap.add_argument("--csv", default="data/sample_braking.csv")
     args = ap.parse_args()
 
-    if args.synthetic_only:
-        run_synthetic()
-        return
-
     run_synthetic()
+    if args.synthetic_only:
+        return
     if args.real or args.all:
         run_real(args.csv)
     if args.adversarial or args.all:
         run_adversarial()
     if args.pinn or args.all:
         run_pinn()
-    if args.pinn_brake or args.all:
-        run_pinn_brake()
-    if args.pinn_combined or args.all:
-        run_pinn_combined()
-    if args.mismatch or args.all:
-        run_mismatch()
+    if args.wheel or args.all:
+        run_wheel(args.quick)
 
 
 if __name__ == "__main__":
