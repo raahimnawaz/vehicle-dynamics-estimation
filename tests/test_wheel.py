@@ -131,7 +131,7 @@ def test_held_out_prediction():
     pinn = H.from_net(train(d, 1), "PINN")
     rows = H.stopping([pinn, H.one_number(d)], TEXTBOOK)
     assert max(abs(x) for r in rows["PINN"].values() for x in r) < 3.0
-    assert max(abs(x) for r in rows["One friction value"].values() for x in r) > 8.0
+    assert max(abs(x) for r in rows["Batch fit: one friction value"].values() for x in r) > 8.0
 
 
 @pytest.mark.slow
