@@ -17,6 +17,10 @@ What is done and what is open (section numbers refer to [RESULTS.md](RESULTS.md)
 - [x] Wheel rotational dynamics, and a filter that estimates slip, an unknown deceleration and the brake gain (§4b)
 - [x] Closed ABS loop with a supervisor that picks the controller (§4c)
 - [ ] Run the loop on an ESP32: processor-in-the-loop first, then a second board simulating the car over CAN
+- [ ] **Gains that change during the stop.** Pressure moves slip at a rate proportional to $1/v$ ($\dot s \approx \frac{R K_b}{I v}\,p$), so Slip PI's fixed gains make a loop three times stronger at 10 m/s than at 30. Three steps, each worth doing only if the last leaves a gap (PINN control's proportional term is already scaled by speed):
+  1. Scale both Slip PI gains by $v/v_0$, with a floor, and retune with the same grid search. The target is the gap to PINN control on a known road (3.6 % against 1.3 % on the panic stop).
+  2. A lookup table over speed and estimated grip. Needs randomised tuning stops and separate test stops, because 16 numbers would memorise four stops, and a filtered grip estimate, because gains and estimate feed each other.
+  3. A small network for the gains, trained by gradient descent through a differentiable simulator on a smooth cost (squared slip error), and judged on stopping distance.
 - [ ] **Real logs.** Wheel speed, brake pressure, lateral acceleration and speed from an instrumented car. The calibration needs only those four channels and some straight-line braking
 - [ ] **Less noise-sensitive slip.** Fit the states and the tyre together instead of smoothing first; the error at 4× noise is 0.035
 - [ ] Port `WheelPINN` and its filter to C++ (the port covers `MuNet` and the two-state EKF)
