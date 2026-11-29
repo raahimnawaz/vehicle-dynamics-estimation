@@ -119,6 +119,13 @@ def calibration_set(seed: int = 0, n_runs: int = 24, corner: str = "mixed", tyre
     `radius_error` scales the wheel speed the car reports; `pressure_delay` shifts the
     pressure channel by that many 10 ms samples.
     """
+    logs, truth = calibration_runs(seed, n_runs, corner, tyre, noise, radius_error, pressure_delay)
+    return build_logs(logs, truth, noise)
+
+
+def calibration_runs(seed: int = 0, n_runs: int = 24, corner: str = "mixed", tyre: Tyre = TEXTBOOK,
+                     noise: float = 1.0, radius_error: float = 0.0, pressure_delay: int = 0):
+    """Sensed runs and the truth behind them."""
     rng = np.random.default_rng(seed)
     truth = [simulate(p, tyre) for p in calibration_plans(seed, n_runs, corner, tyre)]
     logs = [sense(r, rng, {k: noise * v for k, v in SENSOR_NOISE.items()}) for r in truth]
@@ -126,7 +133,7 @@ def calibration_set(seed: int = 0, n_runs: int = 24, corner: str = "mixed", tyre
         r.w = r.w * (1.0 + radius_error)
         if pressure_delay:
             r.p = np.r_[np.full(pressure_delay, r.p[0]), r.p[:-pressure_delay]]
-    return build_logs(logs, truth, noise)
+    return logs, truth
 
 
 def _mlp(h: int = 32) -> nn.Sequential:

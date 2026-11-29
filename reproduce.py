@@ -410,7 +410,12 @@ def _summary(held: list[dict]) -> dict:
                          "lock_mean": float(lock.mean()), "lock_worst": float(lock.max())}
         tracking = {e: {k: float(np.mean([r["tracking"][e][k] for r in rows])) for k in rows[0]["tracking"][e]}
                     for e in rows[0]["tracking"]}
-        out[tyre] = {"models": models, "tracking": tracking}
+        control = {s: {c: {"extra": float(np.mean([r["control"][s][c][0] for r in rows])),
+                           "worst": float(np.max([r["control"][s][c][0] for r in rows])),
+                           "locked": float(np.mean([r["control"][s][c][1] for r in rows])),
+                           "stopped": all(r["control"][s][c][2] for r in rows)} for c in rows[0]["control"][s]}
+                   for s in rows[0]["control"]}
+        out[tyre] = {"models": models, "tracking": tracking, "control": control}
     return out
 
 
@@ -448,12 +453,57 @@ def _wheel_figures(held, summary):
         axes[2].barh(y + off, v, height=0.36, color=TYRE_COLOUR[tname], label=f"{tname} tyre")
         for yy, x in zip(y + off, v):
             axes[2].text(x + 0.25, yy, f"{x:.1f}", color=INK, va="center", fontsize=8.5)
-    axes[2].set_yticks(y, [n.replace(", free", ",\nfree") for n in names])
+    axes[2].set_yticks(y, [n.replace("Batch fit: Pacejka, free", "Batch fit: Pacejka,\nfree") for n in names])
     _style(axes[2], "Stopping distance, worst error", "error (%)")
     axes[2].grid(axis="y", visible=False)
     axes[2].tick_params(axis="y", colors=INK)
     axes[2].legend(frameon=False, labelcolor=INK, fontsize=9, loc="upper right", bbox_to_anchor=(1.0, 0.62))
     fig.savefig(os.path.join(RESULTS, "wheel_pinn.png"), dpi=160, facecolor=SURFACE)
+    plt.close(fig)
+
+
+MODE_COLOUR = {"driver": "#6f6e6a", "PINN": "#3987e5", "slip PI": "#d95926", "PINN, rescaled": "#199e70",
+               "release": "#e8e6e3", "low speed": "#a8a6a0"}
+
+
+def _control_figure(state):
+    from src.control import abs_loop as A
+    from src.ml.wheel_pinn import WheelPINN
+    from src.scenarios import holdout as H
+    net = WheelPINN()
+    net.load_state_dict(state)
+    pinn = H.from_net(net, "PINN")
+    stop = next(s for s in A.stops() if s.name.startswith("Wet patch, 1.2"))
+    r = A.run(stop, A.Supervisor(pinn, {}, {}), 1)
+    t, v, w, s, p, cmd = (np.array([row[i] for row in r["log"]], dtype=float) for i in range(6))
+    modes = [row[6] for row in r["log"]]
+    fig, ax = plt.subplots(3, 1, figsize=(11, 6.4), sharex=True, gridspec_kw={"height_ratios": [1, 1, 0.22]})
+    fig.patch.set_facecolor(SURFACE)
+    ax[0].plot(t, v, color=INK, linewidth=2, label="car")
+    ax[0].plot(t, w, color="#3987e5", linewidth=1.4, label="wheel")
+    ax[1].plot(t, p, color="#3987e5", linewidth=1.6, label="line pressure")
+    _style(ax[0], "One stop with a wet patch: the supervisor changes controller", "", "speed (m/s)")
+    _style(ax[1], "", "", "pressure (bar)")
+    for a in ax[:2]:
+        a.axvspan(1.2, 2.2, color="#ffffff", alpha=0.08, linewidth=0)
+        a.legend(frameon=False, labelcolor=INK, fontsize=9, loc="upper right")
+    ax[0].text(1.7, 2.0, "wet road", color=MUTED, ha="center", fontsize=9)
+    _style(ax[2], "", "time (s)")
+    ax[2].set_yticks([])
+    ax[2].grid(visible=False)
+    k = 0
+    while k < len(t):
+        j = k
+        while j < len(t) and modes[j] == modes[k]:
+            j += 1
+        a, b = t[k], t[j - 1] + 1.0 / A.RATE
+        ax[2].barh(0, b - a, left=a, height=1, color=MODE_COLOUR[modes[k]], edgecolor=SURFACE, linewidth=1)
+        if b - a > 0.25:
+            ax[2].text((a + b) / 2, 0, modes[k], color="#ffffff", ha="center", va="center", fontsize=9)
+        k = j
+    ax[2].set_ylim(-0.5, 0.5)
+    fig.tight_layout()
+    fig.savefig(os.path.join(RESULTS, "abs_loop.png"), dpi=160, facecolor=SURFACE)
     plt.close(fig)
 
 
@@ -473,9 +523,12 @@ def run_wheel(quick: bool = False) -> None:
                   f"{e['stop_worst']:.1f} %  lock {e['lock_mean']:.1f} / {e['lock_worst']:.1f} %")
         for effect, row in s["tracking"].items():
             print(f"  {effect:26s} " + "  ".join(f"{k} {v:.3f}" for k, v in row.items()))
+        for stop, row in s["control"].items():
+            print(f"  {stop:30s} " + "  ".join(f"{k} {v['extra']:.1f}% ({v['locked']:.2f} s locked)" for k, v in row.items()))
     if quick:
         return
     _wheel_figures(held, summary)
+    _control_figure(next(r["state"] for r in held if r["tyre"] == "textbook" and r["seed"] == 0))
     torch.save(next(r["state"] for r in held if r["tyre"] == "textbook" and r["seed"] == 0),
                os.path.join("models", "wheel_pinn.pth"))
     with open(os.path.join(RESULTS, "wheel_study.json"), "w") as f:

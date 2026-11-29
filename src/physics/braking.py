@@ -12,6 +12,7 @@ they delay the slip. All four wheels are lumped into one.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 
 import numpy as np
 
@@ -34,6 +35,10 @@ class Tyre:
 
     def __call__(self, s, a_y):
         return self.mu(s) * self.lat(a_y)
+
+    @cached_property
+    def peak_mu(self) -> float:
+        return self.peak[1]
 
     @property
     def peak(self) -> tuple[float, float]:

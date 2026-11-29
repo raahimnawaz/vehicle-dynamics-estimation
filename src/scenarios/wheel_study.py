@@ -9,7 +9,8 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import torch
 
-from src.ml.wheel_pinn import calibration_set, train
+from src.control import abs_loop as A
+from src.ml.wheel_pinn import build_logs, calibration_runs, calibration_set, train
 from src.physics.braking import OFF_FORMULA, TEXTBOOK, ay_range
 from src.scenarios import holdout as H
 
@@ -52,18 +53,39 @@ def _held_out(job):
     tname, seed = job
     torch.set_num_threads(1)
     tyre = TYRES[tname]
-    d = calibration_set(seed, tyre=tyre)
+    runs, truth = calibration_runs(seed, tyre=tyre)
+    d = build_logs(runs, truth)
     net = train(d, seed)
     pinn = H.from_net(net, "PINN")
-    grey, free = H.grey_box(d), H.grey_box(d, free_limit=True)
-    models = [H.one_number(d), H.friction_circle(d), grey, free,
+    grey = H.grey_box(d)
+    models = [H.one_number(d), H.friction_circle(d), grey, H.grey_box(d, free_limit=True), H.mlp_surface(d, seed),
               H.from_net(train(d, seed, use_lateral=False), "PINN without cornering"), pinn]
-    filters = {"Speed only": (H.speed_ekf, pinn), "Wheel torque": (H.torque_ekf, grey),
-               "Pacejka formula": (H.tyre_ekf, grey), "PINN": (H.tyre_ekf, pinn)}
+    filters = {"Batch fit": (H.batch_window, pinn), "EKF, speed only": (H.speed_ekf, pinn),
+               "EKF, wheel torque": (H.torque_ekf, grey), "MLP": (H.mlp_window(runs, seed), pinn),
+               "EKF + Pacejka": (H.tyre_ekf, grey), "EKF + PINN": (H.tyre_ekf, pinn)}
     return {"tyre": tname, "seed": seed, "errors": {m.name: errors(m, tyre) for m in models},
             "stopping": H.stopping(models, tyre),
             "tracking": H.tracking(filters, tyre, noise_seed=500 + 50 * seed),
+            "control": control(pinn, tyre, seed),
             "state": net.state_dict(), "slip_rms": float(np.std(d.s - d.s_true)), "n": len(d.s)}
+
+
+def controllers(pinn) -> dict:
+    return {"No ABS": A.Driver, "Rules": A.Rules, "Slip PI": A.SlipPI,
+            "PINN control": lambda: A.TyreControl(pinn), "Supervisor": lambda: A.Supervisor(pinn, {}, {})}
+
+
+def control(pinn, tyre, seed: int, n_noise: int = 2) -> dict:
+    """{stop: {controller: (extra distance %, wheel-lock time s, stopped)}}."""
+    out = {}
+    for stop in A.stops(tyre):
+        best = A.best_possible(stop)
+        out[stop.name] = {}
+        for name, make in controllers(pinn).items():
+            rs = [A.run(stop, make(), 9000 + 10 * seed + j) for j in range(n_noise)]
+            out[stop.name][name] = (float(np.mean([100 * (r["dist"] / best - 1) for r in rs])),
+                                    float(np.mean([r["locked"] for r in rs])), all(r["stopped"] for r in rs))
+    return out
 
 
 def _map(fn, jobs):

@@ -44,7 +44,7 @@ def one_number(d: Logs) -> Model:
     sel = d.s > 0.08
     mu = float(np.mean(-(d.dv[sel] + K_DRAG * d.v[sel] ** 2) / G))
     f = -(d.dv + K_DRAG * d.v ** 2) / G
-    return Model("One friction value", Tyre("", lambda s: mu * np.minimum(np.asarray(s) / 0.05, 1.0),
+    return Model("Batch fit: one friction value", Tyre("", lambda s: mu * np.minimum(np.asarray(s) / 0.05, 1.0),
                                             lambda a: np.ones_like(np.asarray(a, dtype=float))), _fit_kb(f, d))
 
 
@@ -54,7 +54,7 @@ def friction_circle(d: Logs) -> Model:
     f = -(d.dv + K_DRAG * d.v ** 2) / G
     fit = least_squares(lambda m: f[sel] - np.sqrt(np.clip(m[0] ** 2 - (d.ay[sel] / G) ** 2, 0, None)), [0.8])
     mu = float(fit.x[0])
-    return Model("Friction circle", Tyre("", lambda s: mu * np.minimum(np.asarray(s) / 0.05, 1.0),
+    return Model("Batch fit: friction circle", Tyre("", lambda s: mu * np.minimum(np.asarray(s) / 0.05, 1.0),
                                          lambda a: np.sqrt(np.clip(1 - (np.asarray(a, dtype=float) / (G * mu)) ** 2, 0, None))), _fit_kb(f, d))
 
 
@@ -80,7 +80,7 @@ def grey_box(d: Logs, free_limit: bool = False) -> Model:
         starts = [best] + starts[:3]
         w = tuple(1.0 / np.std(r) for r in parts(best))
     q = best
-    name = "Pacejka formula, free cornering limit" if free_limit else "Pacejka formula"
+    name = "Batch fit: Pacejka, free cornering limit" if free_limit else "Batch fit: Pacejka"
     return Model(name, Tyre("", lambda s: mu_pacejka(s, *q[:4]), lambda a: lat(q, a)), float(q[4]))
 
 
@@ -91,6 +91,53 @@ def from_net(net: WheelPINN, name: str, ay_max: float = 8.0) -> Model:
         mu = net.mu(torch.tensor(s, dtype=torch.float32)).numpy()
         lat = net.lat(torch.tensor(a, dtype=torch.float32)).numpy()
     return Model(name, Tyre("", lambda x: np.interp(x, s, mu), lambda x: np.interp(np.abs(x), a, lat)), float(net.kb.detach()))
+
+
+def mlp_surface(d: Logs, seed: int = 0, epochs: int = 3000) -> Model:
+    """Plain network: regress friction on (slip, a_y), with no equations of motion."""
+    torch.manual_seed(seed)
+    net = torch.nn.Sequential(torch.nn.Linear(2, 32), torch.nn.Tanh(), torch.nn.Linear(32, 32), torch.nn.Tanh(), torch.nn.Linear(32, 1))
+    f = -(d.dv + K_DRAG * d.v ** 2) / G
+    x = torch.tensor(np.c_[d.s * 5, np.abs(d.ay) / G], dtype=torch.float32)
+    y = torch.tensor(f, dtype=torch.float32)
+    opt = torch.optim.Adam(net.parameters(), lr=5e-3)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs, eta_min=1e-4)
+    for _ in range(epochs):
+        opt.zero_grad()
+        (net(x).squeeze(-1) - y).pow(2).mean().backward()
+        opt.step(); sched.step()
+    s, a = np.linspace(0, 0.35, 351), np.linspace(0, 8, 161)
+    with torch.no_grad():
+        grid = net(torch.tensor(np.stack(np.meshgrid(s * 5, a / G, indexing="ij"), -1).reshape(-1, 2), dtype=torch.float32)).numpy().reshape(len(s), len(a))
+    from scipy.interpolate import RegularGridInterpolator
+    rgi = RegularGridInterpolator((s, a), grid, bounds_error=False, fill_value=None)
+    return Model("MLP (no physics)", Surface(rgi), _fit_kb(f, d))
+
+
+@dataclass(frozen=True)
+class Surface:
+    """A friction surface that is not a product of two curves."""
+    rgi: object
+
+    def __call__(self, s, a_y):
+        s, a = np.broadcast_arrays(np.clip(s, 0, 0.35), np.abs(a_y))
+        return self.rgi(np.stack([s, a], -1)).reshape(s.shape)
+
+    def mu(self, s):
+        return self(s, 0.0)
+
+    def peak_at(self, ay):
+        s = np.linspace(0, 0.35, 701)
+        m = self(s, ay)
+        i = int(np.argmax(m))
+        return float(s[i]), float(m[i])
+
+    @property
+    def peak(self):
+        return self.peak_at(0.0)
+
+    def lat(self, a):
+        return np.array([self.peak_at(x)[1] for x in np.atleast_1d(a)]) / self.peak[1]
 
 
 # --- stopping -----------------------------------------------------------------
@@ -104,7 +151,7 @@ def abs_stop(tyre, kb, ay: float, v0: float = 30.0, v1: float = 10.0) -> float:
 
 
 def lock_pressure(tyre: Tyre, kb: float, ay: float) -> float:
-    return R * M * G * tyre.peak[1] * float(tyre.lat(ay)) / kb
+    return R * M * G * tyre.peak[1] * float(np.squeeze(tyre.lat(ay))) / kb
 
 
 def stopping(models: list[Model], tyre: Tyre, ays=(0.0, 2.0, 4.0, 5.5)) -> dict:
@@ -121,38 +168,95 @@ def stopping(models: list[Model], tyre: Tyre, ays=(0.0, 2.0, 4.0, 5.5)) -> dict:
 # --- live tracking ------------------------------------------------------------
 
 # Process noise per state, tuned by `tune_filters` on runs that are not in the comparison.
+Q_BATCH = 0.25                              # window length, s
 Q_SPEED = (2e-4, 0.1)
 Q_TORQUE = (0.02, 20.0, 0.2, 0.1, 1.0)      # last: prior variance of Kb
 Q_TYRE = (2e-4, 2.0, 5e-4, 0.1)
 
 
-def _run_filter(f, h_idx, x0, P0, Q, Rm, zs, us, n_sub=5):
+class Filter:
     """EKF with numerical Jacobians and implicit-Euler steps (the wheel is stiff)."""
-    n = len(x0)
-    x, P = np.array(x0, float), np.diag(np.array(P0, float))
-    H = np.zeros((len(h_idx), n))
-    for i, j in enumerate(h_idx):
-        H[i, j] = 1.0
-    Qd, Rd = np.diag(Q) * DT_LOG / n_sub, np.diag(Rm)
-    out = np.empty((len(zs), n))
-    dt = DT_LOG / n_sub
-    eye = np.eye(n)
-    eps = 1e-4 * np.maximum(np.abs(x0), 1.0)
+
+    def __init__(self, f, h_idx, x0, P0, Q, Rm, dt=DT_LOG, n_sub=5):
+        n = len(x0)
+        self.f, self.n_sub, self.dt = f, n_sub, dt / n_sub
+        self.x, self.P = np.array(x0, float), np.diag(np.array(P0, float))
+        self.H = np.eye(n)[list(h_idx)]
+        self.Q, self.R, self.eye = np.diag(Q) * self.dt, np.diag(Rm), np.eye(n)
+        self.eps = 1e-4 * np.maximum(np.abs(x0), 1.0)
+
+    def predict(self, u):
+        for _ in range(self.n_sub):
+            fx = self.f(self.x, u)
+            J = np.column_stack([(self.f(self.x + e * self.eye[i], u) - fx) / e for i, e in enumerate(self.eps)])
+            A = np.linalg.inv(self.eye - self.dt * J)
+            self.x = self.x + A @ fx * self.dt
+            self.P = A @ self.P @ A.T + self.Q
+
+    def update(self, z):
+        H, P = self.H, self.P
+        K = P @ H.T @ np.linalg.inv(H @ P @ H.T + self.R)
+        self.x = self.x + K @ (z - H @ self.x)
+        B = self.eye - K @ H
+        self.P = B @ P @ B.T + K @ self.R @ K.T
+        self.x[0] = max(self.x[0], 1.0)
+        return self.x
+
+
+def _run_filter(f, h_idx, x0, P0, Q, Rm, zs, us, n_sub=5):
+    flt = Filter(f, h_idx, x0, P0, Q, Rm, n_sub=n_sub)
+    out = np.empty((len(zs), len(x0)))
     for k, z in enumerate(zs):
         if k:
-            for _ in range(n_sub):
-                fx = f(x, us[k - 1])
-                J = np.column_stack([(f(x + e * eye[i], us[k - 1]) - fx) / e for i, e in enumerate(eps)])
-                A = np.linalg.inv(eye - dt * J)
-                x = x + A @ fx * dt
-                P = A @ P @ A.T + Qd
-        S = H @ P @ H.T + Rd
-        K = P @ H.T @ np.linalg.inv(S)
-        x = x + K @ (z - H @ x)
-        P = (eye - K @ H) @ P @ (eye - K @ H).T + K @ Rd @ K.T
-        x[0] = max(x[0], 1.0)
-        out[k] = x
+            flt.predict(us[k - 1])
+        out[k] = flt.update(z)
     return out
+
+
+def batch_window(log: Run, model: Model, q=Q_BATCH) -> np.ndarray:
+    """Least-squares line through the last q seconds of speed."""
+    n = max(3, int(round(q / DT_LOG)))
+    out = np.zeros(len(log.t))
+    for k in range(2, len(log.t)):
+        i = max(0, k - n + 1)
+        t = log.t[i:k + 1] - log.t[i:k + 1].mean()
+        v = log.v[i:k + 1]
+        out[k] = (-(t @ v) / (t @ t) - K_DRAG * v.mean() ** 2) / G if k - i >= 5 else 0.0
+    return out
+
+
+N_WIN = 25
+
+
+def _windows(log: Run) -> np.ndarray:
+    k = np.arange(N_WIN - 1, len(log.t))[:, None] + np.arange(-N_WIN + 1, 1)[None]
+    v0 = log.v[k].mean(1, keepdims=True)
+    return np.c_[log.v[k] - v0, R * log.w[k] - v0, log.p[k] / 50, log.ay[k] / 5, v0 / 30]
+
+
+def mlp_window(runs: list[Run], seed: int = 0, epochs: int = 1500):
+    """Plain network: 0.25 s of the four sensors to friction in use, trained on smoothed deceleration."""
+    from src.ml.wheel_pinn import rts_smooth
+    X, Y = [], []
+    for r in runs:
+        v, dv = rts_smooth(r.v, SENSOR_NOISE["v"], q=60.0)
+        X.append(_windows(r)); Y.append(-(dv + K_DRAG * v ** 2)[N_WIN - 1:] / G)
+    x, y = torch.tensor(np.concatenate(X), dtype=torch.float32), torch.tensor(np.concatenate(Y), dtype=torch.float32)
+    torch.manual_seed(seed)
+    net = torch.nn.Sequential(torch.nn.Linear(x.shape[1], 64), torch.nn.Tanh(), torch.nn.Linear(64, 64), torch.nn.Tanh(), torch.nn.Linear(64, 1))
+    opt = torch.optim.AdamW(net.parameters(), lr=3e-3, weight_decay=1e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs, eta_min=1e-4)
+    for _ in range(epochs):
+        opt.zero_grad()
+        (net(x).squeeze(-1) - y).pow(2).mean().backward()
+        opt.step(); sched.step()
+
+    def run(log: Run, model: Model) -> np.ndarray:
+        out = np.zeros(len(log.t))
+        with torch.no_grad():
+            out[N_WIN - 1:] = net(torch.tensor(_windows(log), dtype=torch.float32)).squeeze(-1).numpy()
+        return out
+    return run
 
 
 def speed_ekf(log: Run, model: Model, q=Q_SPEED) -> np.ndarray:
@@ -173,8 +277,8 @@ def torque_ekf(log: Run, model: Model, q=Q_TORQUE) -> np.ndarray:
     return o[:, 2]
 
 
-def tyre_ekf(log: Run, model: Model, q=Q_TYRE, full: bool = False):
-    """State (v, w, d, kb): learned tyre inside the filter.
+def tyre_filter(model: Model, v0: float, w0: float, q=None, dt: float = DT_LOG) -> Filter:
+    """State (v, w, d, kb): a calibrated tyre inside the filter; input (p, a_y).
 
     d is an unknown deceleration (hill, wind); kb lets a fading pad show itself.
     """
@@ -182,9 +286,17 @@ def tyre_ekf(log: Run, model: Model, q=Q_TYRE, full: bool = False):
         s = min(max(1 - R * x[1] / x[0], 0.0), 0.35)
         mu = float(model.tyre(s, u[1]))
         return np.array([-mu * G - K_DRAG * x[0] ** 2 - x[2], (R * M * G * mu - x[3] * u[0]) / I, 0.0, 0.0])
-    o = _run_filter(f, [0, 1], [log.v[:10].mean(), log.w[:10].mean(), 0.0, model.kb], [0.05, 0.1, 0.5, 25.0],
-                    list(q),
-                    [SENSOR_NOISE["v"] ** 2, SENSOR_NOISE["w"] ** 2], np.c_[log.v, log.w], np.c_[log.p, log.ay])
+    return Filter(f, [0, 1], [v0, w0, 0.0, model.kb], [0.05, 0.1, 0.5, 25.0], list(q or Q_TYRE),
+                  [SENSOR_NOISE["v"] ** 2, SENSOR_NOISE["w"] ** 2], dt=dt)
+
+
+def tyre_ekf(log: Run, model: Model, q=None, full: bool = False):
+    flt = tyre_filter(model, log.v[:10].mean(), log.w[:10].mean(), q)
+    o = np.empty((len(log.t), 4))
+    for k in range(len(log.t)):
+        if k:
+            flt.predict((log.p[k - 1], log.ay[k - 1]))
+        o[k] = flt.update(np.array([log.v[k], log.w[k]]))
     s = np.clip(1 - R * o[:, 1] / o[:, 0], 0, 0.35)
     mu = np.array([float(model.tyre(a, b)) for a, b in zip(s, log.ay)])
     return (mu, o) if full else mu
@@ -213,7 +325,7 @@ def tracking(filters: dict, tyre: Tyre, n_noise: int = 5, noise_seed: int = 500)
     for name, plan in tracking_plans(limit).items():
         truth = simulate(plan, tyre)
         used = truth.F / (M * G)
-        sel = (truth.t > 0.2) & (truth.v > 6.0)
+        sel = (truth.t > 0.24) & (truth.v > 6.0)
         rows = {k: [] for k in filters}
         for j in range(n_noise):
             log = sense(truth, np.random.default_rng(noise_seed + j))
@@ -240,7 +352,8 @@ def tune_filters(model: Model, tyre: Tyre) -> dict:
             sel = (r.t > 0.2) & (r.v > 6.0)
             e.append(np.mean((fn(log, model, q=q) - r.F / (M * G))[sel] ** 2))
         return float(np.sqrt(np.mean(e)))
-    grids = {speed_ekf: product((2e-4, 2e-2), (0.02, 0.05, 0.1, 0.2, 0.5, 1.5)),
+    grids = {batch_window: (0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5),
+             speed_ekf: product((2e-4, 2e-2), (0.02, 0.05, 0.1, 0.2, 0.5, 1.5)),
              torque_ekf: product((2e-3, 2e-2), (0.2, 2.0, 20.0), (0.02, 0.07, 0.2, 0.7, 2.0), (0.01, 0.1, 1.0), (1.0, 4.0)),
              tyre_ekf: product((2e-4, 2e-3), (0.2, 2.0, 20.0), (5e-4, 5e-3, 0.05), (1e-3, 0.01, 0.1))}
     return {fn.__name__: min(((score(fn, q), q) for q in g)) for fn, g in grids.items()}
