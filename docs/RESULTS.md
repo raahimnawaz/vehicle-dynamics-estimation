@@ -1,6 +1,6 @@
 # Results in full
 
-Every experiment behind the [README](../README.md): setup, tables, ablations and limits, plus the physical model at the end. Section numbers are the ones [CORRECTIONS.md](CORRECTIONS.md) and [ROADMAP.md](ROADMAP.md) cite.
+Every experiment behind the [README](../README.md): setup, tables, ablations and limits, plus the physical model at the end.
 
 ## Scope
 
@@ -68,16 +68,16 @@ A small MLP $\mu_\theta : s \mapsto \mu$ trained against the ODE residual, with 
 | Constraint | $\mu(0) = 0$ boundary only |
 | Recovered peak (s, μ) | $(0.127,\ 0.889)$ — true peak $(0.127,\ 0.900)$ |
 | mean $\lvert \hat\mu - \mu_{\text{true}} \rvert$ (in-range) | **0.013** |
-| max  $\lvert \hat\mu - \mu_{\text{true}} \rvert$ (in-range) | 0.163 at $s = 0.300$, the edge of the data; 0.029 over $s \leq 0.28$ ([C7](CORRECTIONS.md#c7--two-inspection-fixes-that-moved-published-numbers)) |
+| max  $\lvert \hat\mu - \mu_{\text{true}} \rvert$ (in-range) | 0.163 at $s = 0.300$, the edge of the data; 0.029 over $s \leq 0.28$ |
 
-**Every shape prior this net once carried was a false claim about tire physics.** Monotonicity forbade the post-peak fall outright. Symmetric smoothness penalised the concavity that forms the peak. One-sided concavity, shipped for months, penalised the true curve too, because Pacejka is convex on $s \in [0.233, 0.300]$ as it flattens toward sliding friction. With that prior on, the recovered peak sat at the grid edge on every seed:
+**No shape prior.** The obvious priors each contradict the true curve. Monotonicity forbids the post-peak fall, symmetric smoothness penalises the concavity that forms the peak, and one-sided concavity penalises the flattening toward sliding friction, because Pacejka is convex on $s \in [0.233, 0.300]$. The ablation below was measured with an earlier boundary smoother. With a concavity prior, the recovered peak sits at the grid edge on every seed:
 
 | | peak location (3 seeds) | mean \|Δμ\| |
 |---|---|---:|
 | `lam_concave = 1.0` | 0.300, 0.300, 0.300 | 0.061 |
 | `lam_concave = 0.0` | 0.124, 0.127, 0.125 | **0.013** |
 
-The 1D problem is well posed: $\mu(s)$ is the only unknown, so the ODE residual already determines it and a shape prior can only add bias. Only $\mu(0) = 0$ remains, and that is physics, not a guess about shape. Later networks turned out the same way ([C6](CORRECTIONS.md#c6--a-shape-prior-that-was-standing-in-for-an-under-weighted-anchor)): every net here trains shape-prior free, pinned only by identities true by construction. Full history in [C3](CORRECTIONS.md#c3--a-shape-prior-that-penalised-the-ground-truth).
+The 1D problem is well posed: $\mu(s)$ is the only unknown, so the ODE residual already determines it and a shape prior can only add bias. Only $\mu(0) = 0$ remains, and that is physics, not a guess about shape. Every network here trains without a shape prior, pinned only by identities that are true by construction.
 
 ### 3b. Grey-box Pacejka (`PacejkaNet`)
 
@@ -92,7 +92,7 @@ The industry-standard approach: four learnable scalars $(B, C, D, E)$ through th
 | **mean $\lvert \hat\mu - \mu_{\text{true}} \rvert$** | — | — | **0.007** |
 | **recovered peak** | $(0.127, 0.900)$ | $(0.125, 0.889)$ | 1.6 % in s, 1.2 % in μ |
 
-**Why both?** `PacejkaNet` reaches 0.007 because it *knows the family*; `MuNet` reaches 0.013 without that assumption. That gap is the real cost of being function-free, and it is much smaller than it looked while a misspecified prior was in the way (0.053 against 0.007): **most of the apparent price of dropping structural assumptions was the price of adding a wrong one.** If you know your tire family, take the grey-box. `MuNet` earns its place when the truth sits outside the family you would have assumed.
+**Why both?** `PacejkaNet` reaches 0.007 because it *knows the family*; `MuNet` reaches 0.013 without that assumption. That gap is the cost of being function-free. If you know your tire family, take the grey-box. `MuNet` earns its place when the truth sits outside the family you would have assumed.
 
 ### 3c. One network for braking and cornering (`WheelPINN`)
 
@@ -228,7 +228,7 @@ Apple M-series, arm64, median across batched samples. Both columns are archived 
 | EKF step — vs scalar Python, same math | 289 ns | **7 ns** | **41×** |
 | PINN forward (1→32→32→1) | 10,580 ns | **262 ns** | 40× |
 
-**41× is the fair number.** The NumPy filter spends most of its time on per-call dispatch for 2×2 arrays, which is where an earlier 3,414× headline came from ([history](CORRECTIONS.md#the-3414-speedup)). Latency was never the constraint anyway: even the slowest Python EKF step measured here, 34 µs, fits a 100 Hz control budget nearly 300 times over.
+The NumPy filter spends most of its time on per-call dispatch for 2×2 arrays, so plain Python is the fair baseline. Latency was never the constraint anyway: even the slowest Python EKF step measured here, 34 µs, fits a 100 Hz control budget nearly 300 times over.
 
 ![Python vs C++ benchmark](../results/bench_python_vs_cpp.png)
 
@@ -313,7 +313,7 @@ For the EKF the state is $x = [v, \mu]^T$ with μ modelled as a random walk. Onl
 | job | what it catches |
 |---|---|
 | `test` | ordinary unit regressions, on 3.11 and 3.12 |
-| `regression-guards` | `pytest -m slow`, including the invariant that keeps [C1](CORRECTIONS.md#c1--a-75-drag-coefficient-inconsistency-between-the-two-forward-models) from recurring. `pytest.ini` deselects slow tests by default, so it needs its own job |
+| `regression-guards` | `pytest -m slow`. `pytest.ini` deselects slow tests by default, so it needs its own job |
 | `cpp-parity` | a stale `pinn_weights.h` against the committed model, any Python ↔ C++ divergence, and any allocator linked into the footprint binary |
 | `reproduce` | the end-to-end pipeline still runs, one seed per wheel study (`--all --quick`) |
 
