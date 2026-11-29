@@ -1,8 +1,18 @@
 # Corrections
 
-Every defect that moved, or could have moved, a published number in this repo, with what it moved and how it was found. The [README](../README.md) carries a one-line summary of each.
+Every defect that moved, or could have moved, a published number in this repo, with what it moved and how it was found. Section numbers (§) refer to [RESULTS.md](RESULTS.md).
 
-An audit in August 2026 found three defects in the results (C1-C3) and one test that held the first of them in place (C4). A second pass in September 2026 found two latent traps that had not yet fired (C5), one shape prior standing in for a mis-weighted constraint (C6), and that the tooling written to prevent C1 and C2 from recurring was not actually wired into CI — see [Reproducibility](../README.md#reproducibility) for what runs now. A formal inspection later that month closed eight minor defects, two of which moved published numbers without the pipeline being re-run (C7). All are fixed; each has a dedicated commit with the full analysis. They are documented here rather than quietly patched, because two of the first three were invisible in the outputs, the third was actively protected by a passing test, and the last two had no symptom at all.
+| | what was wrong | what it moved |
+|---|---|---|
+| [C1](#c1--a-75-drag-coefficient-inconsistency-between-the-two-forward-models) | Drag 75× larger in the estimators than in the ground-truth model | EKF mean mismatch error 25.9 % → 3.7 %, MLP 23.3 % → 5.6 % |
+| [C2](#c2--the-c-pinn-applied-the-wrong-activation-scale) | Wrong output activation scale in the C++ PINN | Every C++ friction estimate 9.1 % high; claimed parity was really $2.3\times10^{-1}$ |
+| [C3](#c3--a-shape-prior-that-penalised-the-ground-truth) | Three shape priors, each false about tire physics | `MuNet` mean \|Δμ\| 0.061 → 0.013, interior peak restored |
+| [C4](#c4--a-test-that-pinned-the-bug-in-place) | A test that required the C1 bug to be present | Replaced by a physical invariant |
+| [C5](#c5--two-latent-traps-found-by-audit-closed-before-either-fired) | RK4 at 1st order on time-varying μ; Pacejka defaults for a different tire | No published number; both closed with tests |
+| [C6](#c6--a-shape-prior-that-was-standing-in-for-an-under-weighted-anchor) | A shape prior standing in for an under-weighted anchor | PINN-B mean \|Δμ(s)\| 0.045 → 0.015, worst brake-ramp RMSE 4.4 % → 3.1 % |
+| [C7](#c7--two-inspection-fixes-that-moved-published-numbers) | Inspection fixes (smoother, RNG) shipped without re-running the pipeline | Small shifts across §1, §3 and §4; §4a headers relabelled |
+
+An audit in August 2026 found three defects in the results (C1-C3) and one test that held the first of them in place (C4). A second pass in September 2026 found two latent traps that had not yet fired (C5), one shape prior standing in for a mis-weighted constraint (C6), and that the tooling written to prevent C1 and C2 from recurring was not actually wired into CI — see [Reproducibility](RESULTS.md#reproducibility) for what runs now. A formal inspection later that month closed eight minor defects, two of which moved published numbers without the pipeline being re-run (C7). All are fixed; each has a dedicated commit with the full analysis. They are documented here rather than quietly patched, because two of the first three were invisible in the outputs, the third was actively protected by a passing test, and the last two had no symptom at all.
 
 ## C1 — A 75× drag-coefficient inconsistency between the two forward models
 

@@ -47,12 +47,12 @@ Stored as JSON in [`benchmarks/x86_64-msys2-ucrt64.json`](../benchmarks/x86_64-m
 
 | Quantity | max\|Δ\| |
 |---|---|
-| EKF $v$ | 6.7×10⁻⁹ |
-| EKF $\mu$ | 2.3×10⁻⁹ |
-| EKF $\sigma_v$, $\sigma_\mu$ | 5×10⁻¹¹ — 3×10⁻¹⁰ |
-| PINN $\mu_\theta(s)$ | 2.3×10⁻⁷ |
+| EKF $v$ | 7.4×10⁻⁹ |
+| EKF $\mu$ | 2.0×10⁻⁹ |
+| EKF $\sigma_v$, $\sigma_\mu$ | 5×10⁻¹¹ to 3.9×10⁻¹⁰ |
+| PINN $\mu_\theta(s)$ | 3.2×10⁻⁷ |
 
-The PINN gap is limited by the Python model running in float32 while the C++ port runs in float64; reductions in the matmul and the weights themselves are quantised, so 2×10⁻⁷ is the algorithmic floor for this comparison.
+The PINN gap is limited by the Python model running in float32 while the C++ port runs in float64; reductions in the matmul and the weights themselves are quantised, so about 3×10⁻⁷ is the algorithmic floor for this comparison.
 
 The EKF gap is the order of magnitude expected from `-ffast-math` FP reordering — no algorithmic divergence.
 
