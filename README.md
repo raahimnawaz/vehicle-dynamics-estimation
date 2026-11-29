@@ -39,11 +39,13 @@ Slip $s$ is how much slower the wheel turns than the road passes. Friction $\mu(
 | Physics-informed network (PINN) | Networks for $\mu$ and $\ell$, trained so both equations of motion hold; no tyre formula | Tyre and brake gain |
 | EKF + tyre | The fitted formula or the PINN inside the filter, which also estimates hills, wind and fading pads | Live grip, slip, brake gain |
 
-The PINN's loss is
+The PINN makes both equations of motion hold at once, averaged over the data, plus two exact facts (no slip, no force; no cornering, no grip lost):
 
-$$\mathcal{L} = \underbrace{w_c\thinspace \overline{(\dot v + g\mu\ell + K v^2)^2}}_{\text{car}} + \underbrace{w_w\thinspace \overline{\Big(\tfrac{I\dot\omega + K_b p}{mR} - g\mu\ell\Big)^2}}_{\text{wheel}} + \underbrace{2\mu(0)^2 + 50\thinspace (\ell(0)-1)^2}_{\text{exact facts}}$$
+$$r_{\text{car}} = \dot v + g\mu\ell + K v^2, \qquad r_{\text{wheel}} = \frac{I\dot\omega + K_b p}{mR} - g\mu\ell$$
 
-The sensors only see the product $\mu\thinspace \ell$; the exact fact $\ell(0)=1$ (no cornering, no grip lost) separates the two.
+$$\mathcal{L} = w_c\langle r_{\text{car}}^2\rangle + w_w\langle r_{\text{wheel}}^2\rangle + 2\mu(0)^2 + 50(\ell(0)-1)^2$$
+
+The sensors only see the product $\mu\thinspace \ell$; $\ell(0)=1$ separates the two.
 
 **Controllers.** All see noisy sensors at 200 Hz, with a 5 ms delay and a 20 ms valve lag. The supervisor chooses:
 

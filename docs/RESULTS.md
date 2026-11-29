@@ -111,7 +111,9 @@ The pressure in the line follows the pedal with a lag, so a slow brake delays th
 
 `WheelPINN` learns $\mu(s)$ and $\ell(a_y)$ with no formula for either, plus the brake gain $K_b$, by asking both equations to hold:
 
-$$\mathcal L = w_c\thinspace \overline{\big(\dot v + g\mu\ell + K v^2\big)^2} + w_w\thinspace \overline{\Big(\tfrac{I\dot\omega + K_b p}{mR} - g\mu\ell\Big)^2} + 2\thinspace \mu(0)^2 + 50\thinspace (\ell(0)-1)^2$$
+$$r_{\text{car}} = \dot v + g\mu\ell + K v^2, \qquad r_{\text{wheel}} = \frac{I\dot\omega + K_b p}{mR} - g\mu\ell$$
+
+$$\mathcal{L} = w_c\langle r_{\text{car}}^2\rangle + w_w\langle r_{\text{wheel}}^2\rangle + 2\mu(0)^2 + 50(\ell(0)-1)^2$$
 
 Derivatives come from a Kalman smoother on each channel; $w_c$ and $w_w$ are set from each equation's own residual variance. Slip is $1 - R\omega/v$ from the smoothed channels, with $R$ calibrated from the moments the wheel rolls free. Calibration is 24 braking runs: half sweep slip through the peak, half hold pressure below the limit with lags of 0.02–0.3 s, two thirds of them while cornering.
 
