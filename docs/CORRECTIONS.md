@@ -182,7 +182,7 @@ samples that were already in. Every net retrained on the new sets:
 | `MuNet` mean / max $\lvert\Delta\mu\rvert$ | 0.013 / 0.073 | 0.013 / **0.163** |
 | `MuNet` recovered peak | (0.124, 0.890) | (0.127, 0.889) |
 | PINN-B mean $\lvert\Delta\mu(s)\rvert$ | 0.015 | 0.013 |
-| PINN-C mean $\lvert\Delta\mu\rvert$ / $\lvert\Delta\,\mathrm{ellipse}\rvert$ | 0.005 / 0.004 | 0.005 / 0.004 |
+| PINN-C mean $\lvert\Delta\mu\rvert$ / $\lvert\Delta\thinspace \mathrm{ellipse}\rvert$ | 0.005 / 0.004 | 0.005 / 0.004 |
 | PINN-B worst-case brake-ramp RMSE | 3.1 % | 3.1 % |
 | PINN-C worst-case cornering RMSE | 2.0 % | 1.9 % |
 | C++ PINN parity | $1.9\times10^{-7}$ | $3.2\times10^{-7}$ |
@@ -214,7 +214,7 @@ the cells measure.
 
 Found in November 2026 while merging the brake-aware and cornering-aware networks into one.
 
-**Pressure does not change the tyre.** The study modelled slow brakes as $\mu_{\text{eff}}(t) = \mu(s)\,(1 - e^{-t/\tau})$ with slip on a fixed schedule. A tyre makes the same force at a given slip however the pressure arrived; slow brakes delay the *slip*. With slip measured, a slip-only network has nothing to correct, so the headline (PINN-B 3.1 % against 17.9 %) came from the simulator, not from the sensor.
+**Pressure does not change the tyre.** The study modelled slow brakes as $\mu_{\text{eff}}(t) = \mu(s)\thinspace (1 - e^{-t/\tau})$ with slip on a fixed schedule. A tyre makes the same force at a given slip however the pressure arrived; slow brakes delay the *slip*. With slip measured, a slip-only network has nothing to correct, so the headline (PINN-B 3.1 % against 17.9 %) came from the simulator, not from the sensor.
 
 **The networks were handed the answer.** PINN-B's pressure input was exactly the factor $1 - e^{-t/\tau}$ used to make the truth, and PINN-C's lateral input was normalised by the tyre's true peak friction. Both were noiseless, as was slip.
 

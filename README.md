@@ -25,7 +25,7 @@ How hard a car can brake depends on its tyres, and nothing on the car measures t
 
 **Physics.** Pressure brakes the wheel, the slowed wheel slips against the road, and slip makes the force:
 
-$$m\,\dot v = -F - k v^2, \qquad I\,\dot\omega = R F - K_b\,p, \qquad F = m g\,\mu(s)\,\ell(a_y)$$
+$$m\thinspace \dot v = -F - k v^2, \qquad I\thinspace \dot\omega = R F - K_b\thinspace p, \qquad F = m g\thinspace \mu(s)\thinspace \ell(a_y)$$
 
 Slip $s$ is how much slower the wheel turns than the road passes. Friction $\mu(s)$ peaks near $s \approx 0.13$ and then falls, so past the peak the wheel heads for lock-up. $\ell(a_y)$ is the share of grip left while cornering. Friction, cornering loss, slip and the brake gain $K_b$ are all unknown.
 
@@ -41,9 +41,9 @@ Slip $s$ is how much slower the wheel turns than the road passes. Friction $\mu(
 
 The PINN's loss is
 
-$$\mathcal{L} = \underbrace{w_c\,\overline{(\dot v + g\mu\ell + K v^2)^2}}_{\text{car}} + \underbrace{w_w\,\overline{\Big(\tfrac{I\dot\omega + K_b p}{mR} - g\mu\ell\Big)^2}}_{\text{wheel}} + \underbrace{2\mu(0)^2 + 50\,(\ell(0)-1)^2}_{\text{exact facts}}$$
+$$\mathcal{L} = \underbrace{w_c\thinspace \overline{(\dot v + g\mu\ell + K v^2)^2}}_{\text{car}} + \underbrace{w_w\thinspace \overline{\Big(\tfrac{I\dot\omega + K_b p}{mR} - g\mu\ell\Big)^2}}_{\text{wheel}} + \underbrace{2\mu(0)^2 + 50\thinspace (\ell(0)-1)^2}_{\text{exact facts}}$$
 
-The sensors only see the product $\mu\,\ell$; the exact fact $\ell(0)=1$ (no cornering, no grip lost) separates the two.
+The sensors only see the product $\mu\thinspace \ell$; the exact fact $\ell(0)=1$ (no cornering, no grip lost) separates the two.
 
 **Controllers.** All see noisy sensors at 200 Hz, with a 5 ms delay and a 20 ms valve lag. The supervisor chooses:
 
@@ -56,7 +56,7 @@ The sensors only see the product $\mu\,\ell$; the exact fact $\ell(0)=1$ (no cor
 | Release | The wheel is running away |
 | Low speed: a pressure limit with a margin | Below 3 m/s, where slip is too noisy |
 
-A fifth, rule-based ABS that dumps and builds pressure on slip thresholds, is a baseline.
+The baselines are no ABS at all and a rule-based ABS that dumps and builds pressure on slip thresholds.
 
 **Testing.** Every estimator gets the same 24 noisy calibration runs and is judged on runs it never saw, over five seeds. One tyre follows the Pacejka formula; the other is Burckhardt's wet-asphalt curve with a squarer cornering limit, which the formula doesn't fit. The filters and the controllers' gains are tuned on separate runs.
 

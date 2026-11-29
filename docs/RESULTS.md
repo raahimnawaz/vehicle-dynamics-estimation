@@ -47,7 +47,7 @@ Both converge without retuning. There is no ground truth for this clip, so the u
 
 Real tires do not have a constant friction coefficient. μ depends on the slip ratio $s = (R\omega - v)/v$ and follows the **Pacejka magic formula**:
 
-$$\mu(s) \;=\; D \cdot \sin\!\Big( C \cdot \arctan\!\big( B s - E (B s - \arctan(B s)) \big) \Big).$$
+$$\mu(s) \thickspace =\thickspace  D \cdot \sin\negthinspace \Big( C \cdot \arctan\negthinspace \big( B s - E (B s - \arctan(B s)) \big) \Big).$$
 
 The curve **rises, peaks near $s \approx 0.13$, then falls**. Left of the peak the tire is self-correcting (more slip, more force); right of it $d\mu/ds < 0$ and the loop inverts, so slip grows until the wheel locks. Holding the operating point just left of the peak is what an ABS controller exists to do.
 
@@ -98,7 +98,7 @@ The industry-standard approach: four learnable scalars $(B, C, D, E)$ through th
 
 Brake pressure $p$ makes torque at the wheel, the wheel slips, and slip makes force:
 
-$$m\,\dot v = -F - k v^2, \qquad I\,\dot\omega = R F - K_b\,p, \qquad F = m g\,\mu(s)\,\ell(a_y), \qquad s = 1 - \frac{R\omega}{v}$$
+$$m\thinspace \dot v = -F - k v^2, \qquad I\thinspace \dot\omega = R F - K_b\thinspace p, \qquad F = m g\thinspace \mu(s)\thinspace \ell(a_y), \qquad s = 1 - \frac{R\omega}{v}$$
 
 The pressure in the line follows the pedal with a lag, so a slow brake delays the torque and through it the slip. Force at a given slip does not depend on pressure. The car logs four noisy channels at 100 Hz:
 
@@ -111,7 +111,7 @@ The pressure in the line follows the pedal with a lag, so a slow brake delays th
 
 `WheelPINN` learns $\mu(s)$ and $\ell(a_y)$ with no formula for either, plus the brake gain $K_b$, by asking both equations to hold:
 
-$$\mathcal L = w_c\,\overline{\big(\dot v + g\mu\ell + K v^2\big)^2} + w_w\,\overline{\Big(\tfrac{I\dot\omega + K_b p}{mR} - g\mu\ell\Big)^2} + 2\,\mu(0)^2 + 50\,(\ell(0)-1)^2$$
+$$\mathcal L = w_c\thinspace \overline{\big(\dot v + g\mu\ell + K v^2\big)^2} + w_w\thinspace \overline{\Big(\tfrac{I\dot\omega + K_b p}{mR} - g\mu\ell\Big)^2} + 2\thinspace \mu(0)^2 + 50\thinspace (\ell(0)-1)^2$$
 
 Derivatives come from a Kalman smoother on each channel; $w_c$ and $w_w$ are set from each equation's own residual variance. Slip is $1 - R\omega/v$ from the smoothed channels, with $R$ calibrated from the moments the wheel rolls free. Calibration is 24 braking runs: half sweep slip through the peak, half hold pressure below the limit with lags of 0.02–0.3 s, two thirds of them while cornering.
 
@@ -237,7 +237,7 @@ Off-formula tyre:
 
 - **Rules** dumps pressure when slip is high and rising, holds while the wheel recovers, returns quickly to most of the pressure that locked it and builds slowly.
 - **Slip PI** controls slip computed from the two raw speeds to 0.12.
-- **PINN control** commands the pressure that holds peak grip at the present lateral acceleration, $p = \mu_{\text{peak}}\,\ell(a_y)\,g\,(Rm + I/R)/\hat K_b$, plus speed-scaled feedback on the filtered slip.
+- **PINN control** commands the pressure that holds peak grip at the present lateral acceleration, $p = \mu_{\text{peak}}\thinspace \ell(a_y)\thinspace g\thinspace (Rm + I/R)/\hat K_b$, plus speed-scaled feedback on the filtered slip.
 - **Supervisor** watches the filter's normalised innovation (how far the sensors fall from what the tyre model predicts). When the road changes it hands over to slip PI, measures the new grip from the pressure in use, restarts the filter every 0.25 s with the learned or the rescaled tyre, and returns to PINN control once one of them fits.
 
 Gains for every controller, and the supervisor's speed and pressure margins, come from grid searches on `tuning_stops`. The supervisor's structure was designed while looking at the stops above; the reported numbers use noise draws that played no part in that. Below 3 m/s the wheel locks briefly in some runs.
@@ -321,7 +321,7 @@ python tools/parity_check.py             # verifies Py <-> C++ agreement
 
 Normal force $N = mg$; friction force $F_f = \mu N$; aerodynamic drag $F_d = \tfrac{1}{2} \rho C_d A v^2$. Newton's second law gives
 
-$$m \frac{dv}{dt} \;=\; -F_f - F_d \;=\; -\mu m g \;-\; \tfrac{1}{2} \rho C_d A v^2 \quad\Longrightarrow\quad \frac{dv}{dt} \;=\; -\mu g \;-\; K_{\text{drag}}\, v^2.$$
+$$m \frac{dv}{dt} \thickspace =\thickspace  -F_f - F_d \thickspace =\thickspace  -\mu m g \thickspace -\thickspace  \tfrac{1}{2} \rho C_d A v^2 \quad\Longrightarrow\quad \frac{dv}{dt} \thickspace =\thickspace  -\mu g \thickspace -\thickspace  K_{\text{drag}}\thinspace  v^2.$$
 
 `K_DRAG` is defined once in [`src/physics/wheel.py`](../src/physics/wheel.py) as $\tfrac{1}{2}\rho C_d A / m = 0.4 / 1500 = 2.667\times10^{-4}$ m⁻¹, and every model, estimator, training set, tool and the C++ port import it. That gives 0.21 m/s² of drag deceleration at 28 m/s against 8.8 m/s² of tire friction: aero drag is a ~2 % correction at road speeds.
 
@@ -342,13 +342,13 @@ Slip ratio $s = (R\omega - v)/v$. Two friction models are implemented in [`src/p
 
 ### Inverse problem
 
-Given observed $v_{\text{obs}}(t)$, recover $\theta = \{\mu \text{ or } (B,C,D,E),\ k_{\text{drag}}\}$ by minimising
+Given observed $v_{\text{obs}}(t)$, recover $\theta = \lbrace \mu \text{ or } (B,C,D,E),\ k_{\text{drag}}\rbrace $ by minimising
 
-$$\mathcal{L}(\theta) \;=\; \sum_t \big(v_{\text{obs}}(t) - v_{\text{sim}}(t, \theta)\big)^2$$
+$$\mathcal{L}(\theta) \thickspace =\thickspace  \sum_t \big(v_{\text{obs}}(t) - v_{\text{sim}}(t, \theta)\big)^2$$
 
 via Nelder-Mead (Batch), joint state-parameter EKF, FrictionNet, MuNet or PacejkaNet. `WheelPINN` (§3c) solves the two-equation version.
 
-For the EKF the state is $x = [v, \mu]^T$ with μ modelled as a random walk. Only velocity is observed, so $H = [1, 0]$, the innovation covariance $S = P_{00} + R$ is a scalar, and no matrix inverse appears anywhere in the filter; the C++ port specialises identically. μ is observable not from the measurement directly but through the off-diagonal $P_{10}$ that the propagation step builds up via the $-g\,dt$ Jacobian entry, coupling μ to the velocity residual.
+For the EKF the state is $x = [v, \mu]^T$ with μ modelled as a random walk. Only velocity is observed, so $H = [1, 0]$, the innovation covariance $S = P_{00} + R$ is a scalar, and no matrix inverse appears anywhere in the filter; the C++ port specialises identically. μ is observable not from the measurement directly but through the off-diagonal $P_{10}$ that the propagation step builds up via the $-g\thinspace dt$ Jacobian entry, coupling μ to the velocity residual.
 
 ---
 
