@@ -21,7 +21,6 @@ import sys
 import time
 from datetime import date
 
-import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))

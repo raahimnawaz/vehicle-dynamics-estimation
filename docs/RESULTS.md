@@ -7,9 +7,9 @@ Every experiment behind the [README](../README.md): setup, tables, ablations and
 What these numbers do and do not show:
 
 - **Simulated truth.** Recovery errors are measured against known tyres. The one real clip (§2) has no ground truth.
-- **§3 gives the networks slip.** §3a and §3b isolate the tyre-curve problem: slip follows a schedule and is known exactly. §3c and §4 simulate the wheel, and slip has to be worked out from noisy sensors.
+- **§3a and §3b give the networks slip.** They isolate the tyre-curve problem: slip follows a schedule and is known exactly. §3c and §4 simulate the wheel, and slip has to be worked out from noisy sensors.
 - **One lumped wheel.** No load transfer, no front-to-rear split, no bicycle or yaw model. Lateral acceleration is an input; the tyre's lateral force is not solved for.
-- **Known to every model in §4:** mass, wheel inertia, drag and the sensor noise levels. Unknown: tyre curve, cornering loss, brake gain and, in calibration, the exact rolling radius.
+- **Known to every model in §4:** mass, wheel inertia, drag, rolling radius and the sensor noise levels. Unknown: tyre curve, cornering loss and brake gain. Calibration works out the rolling radius for itself.
 
 ---
 
@@ -45,7 +45,7 @@ Both converge without retuning. There is no ground truth for this clip, so the u
 
 ## 3. PINN: discovering the Pacejka curve from data
 
-Real tires do not have a constant friction coefficient. μ depends on the slip ratio $s = (R\omega - v)/v$ and follows the **Pacejka magic formula**:
+Real tires do not have a constant friction coefficient. μ depends on the slip ratio $s = 1 - R\omega/v$ and follows the **Pacejka magic formula**:
 
 $$\mu(s) \thickspace =\thickspace  D \cdot \sin\negthinspace \Big( C \cdot \arctan\negthinspace \big( B s - E (B s - \arctan(B s)) \big) \Big).$$
 
@@ -100,7 +100,7 @@ Brake pressure $p$ makes torque at the wheel, the wheel slips, and slip makes fo
 
 $$m\thinspace \dot v = -F - k v^2, \qquad I\thinspace \dot\omega = R F - K_b\thinspace p, \qquad F = m g\thinspace \mu(s)\thinspace \ell(a_y), \qquad s = 1 - \frac{R\omega}{v}$$
 
-The pressure in the line follows the pedal with a lag, so a slow brake delays the torque and through it the slip. Force at a given slip does not depend on pressure. The car logs four noisy channels at 100 Hz:
+The pressure in the line follows the pedal with a lag, so a slow brake delays the torque and through it the slip. Force at a given slip does not depend on pressure. It takes the sign of the slip, so a rolling wheel follows the car. The car logs four noisy channels at 100 Hz:
 
 | channel | noise (1σ) |
 |---|---:|
@@ -113,136 +113,174 @@ The pressure in the line follows the pedal with a lag, so a slow brake delays th
 
 $$r_{\text{car}} = \dot v + g\mu\ell + K v^2, \qquad r_{\text{wheel}} = \frac{I\dot\omega + K_b p}{mR} - g\mu\ell$$
 
-$$\mathcal{L} = w_c\langle r_{\text{car}}^2\rangle + w_w\langle r_{\text{wheel}}^2\rangle + 2\mu(0)^2 + 50(\ell(0)-1)^2$$
+$$\mathcal{L} = w_c\langle r_{\text{car}}^2\rangle + w_w\langle r_{\text{wheel}}^2\rangle$$
 
-Derivatives come from a Kalman smoother on each channel; $w_c$ and $w_w$ are set from each equation's own residual variance. Slip is $1 - R\omega/v$ from the smoothed channels, with $R$ calibrated from the moments the wheel rolls free. Calibration is 24 braking runs: half sweep slip through the peak, half hold pressure below the limit with lags of 0.02–0.3 s, two thirds of them while cornering.
+Each curve is a network minus its value at zero, so $\mu(0)=0$ and $\ell(0)=1$ hold exactly. Derivatives come from a Kalman smoother on each channel; $w_c$ and $w_w$ are set from each equation's own residual variance. Slip is $1 - R\omega/v$ from the smoothed channels, with $R$ calibrated from the moments the wheel rolls free. Calibration is 24 braking runs, two thirds of them cornering. Half sweep slip through the peak with a slip controller that sees only its own noisy speeds at 200 Hz; half hold pressure below the limit, with lags of 0.02–0.3 s.
 
 ![One network, two tyres](../results/wheel_pinn.png)
 
 *Five seeds are drawn per tyre in the first two panels. Right: worst error over four cornering levels and five seeds (§4a).*
 
-**Two tyres.** The textbook tyre is the Pacejka formula with a friction circle, the form the grey-box fit assumes. The off-formula tyre is Burckhardt's published wet-asphalt curve with a squarer cornering limit ($\ell = (1-(a_y/6.8)^3)^{1/3}$). That cornering limit is my own choice, made to fall outside the circle.
+**Two tyres.** The textbook tyre is the Pacejka formula with a friction circle, the form the grey-box fit assumes. The other tyre is Burckhardt's published wet-asphalt curve with a squarer cornering limit ($\ell = (1-(a_y/6.8)^3)^{1/3}$). That cornering limit was chosen to fall outside the circle.
 
-| | textbook | off-formula |
+<!-- table:recovery -->
+|  | Textbook tyre | Other tyre |
 |---|---:|---:|
-| mean error in $\mu(s)$ | **0.005** | **0.005** |
-| mean error in $\ell(a_y)$ | **0.003** | **0.004** |
+| mean error in $\mu(s)$ | 0.006 | 0.005 |
+| mean error in $\ell(a_y)$ | 0.003 | 0.004 |
 | $K_b$ (true 40.0 N m/bar) | 39.7 | 39.7 |
+<!-- /table -->
 
 **Ablations and stress** (textbook tyre, mean of five seeds):
 
+<!-- table:cases -->
 | case | $\mu$ error | $\ell$ error | peak slip (true 0.127) | $K_b$ |
 |---|---:|---:|---:|---:|
-| **as shipped** | **0.005** | **0.003** | 0.129 | 39.7 |
-| $\ell(0)=1$ weighted 2 instead of 50 | 0.231 | 0.212 | 0.342 | 40.1 |
-| $\ell(0)=1$ removed | 0.233 | 0.221 | 0.333 | 39.6 |
-| never brakes straight | 0.191 | 0.143 | 0.304 | 39.6 |
-| no cornering input | 0.049 | 0.119 | 0.166 | 39.1 |
-| no wheel equation | 0.004 | 0.003 | 0.129 | not learned |
-| 6 runs instead of 24 | 0.007 | 0.005 | 0.132 | 39.7 |
-| sensor noise ×2 | 0.013 | 0.006 | 0.128 | 39.3 |
-| sensor noise ×4 | 0.035 | 0.013 | 0.134 | 38.3 |
-| wheel radius reported 1 % wrong | 0.005 | 0.003 | 0.129 | 39.7 |
-| pressure channel 30 ms late | 0.006 | 0.004 | 0.134 | 39.9 |
+| **as shipped** | 0.006 | 0.003 | 0.129 | 39.7 |
+| $\ell(0)=1$ not imposed | 0.239 | 0.399 | 0.128 | 39.7 |
+| never brakes straight | 0.325 | 0.701 | 0.128 | 39.7 |
+| no cornering input | 0.049 | 0.119 | 0.134 | 39.0 |
+| no wheel equation | 0.003 | 0.003 | 0.129 | not learned |
+| 6 runs, not 24 | 0.006 | 0.008 | 0.128 | 39.7 |
+| sensor noise ×2 | 0.015 | 0.005 | 0.135 | 39.2 |
+| sensor noise ×4 | 0.037 | 0.013 | 0.137 | 37.9 |
+| wheel radius 1 % wrong | 0.006 | 0.003 | 0.129 | 39.7 |
+| pressure 30 ms late | 0.005 | 0.003 | 0.130 | 39.9 |
+<!-- /table -->
 
-- **$\ell(0)=1$ has to bind in the loss and in the data.** Only the product $\mu\ell$ is observed, so one scale is free. Weaken the constraint, or never brake in a straight line (four of five seeds fail), and the factors come out wrong by 0.2 while the data still fit.
+- **$\ell(0)=1$ is what separates the factors.** Only the product $\mu\ell$ is observed. Without the constraint the tyre curve is wrong by 0.23–0.25 in every seed while the data still fit. The constraint also has to appear in the data: a car that never brakes in a straight line gives errors of 0.08–0.52.
 - **The wheel equation does not improve the tyre curve.** The car equation already determines it. What the wheel equation adds is $K_b$, and with it the pressure at which the wheels lock (§4a) and a filter that notices a faded pad (§4b).
-- **Noise is the limit.** Slip is the ratio of two noisy speeds, so errors grow with noise: 0.005, 0.013, 0.035 at ×1, ×2, ×4.
+- **Noise is the limit.** Slip is the ratio of two noisy speeds, so errors grow with noise: 0.006, 0.015, 0.037 at ×1, ×2, ×4.
 
 ## 4. Held-out comparison on equal information
 
-Every model is calibrated on the same noisy logs and judged on runs it never saw. Five calibration seeds, two tyres. All numbers are in [`results/wheel_study.json`](../results/wheel_study.json).
+Every model is calibrated on the same noisy logs and judged on runs it never saw. Five calibration seeds, two tyres. Every number is in [`results/wheel_study.json`](../results/wheel_study.json), the tables are written from it by [`tools/docs_tables.py`](../tools/docs_tables.py), and a test holds them to it. Tuned constants come from the searches in [`src/scenarios/tune.py`](../src/scenarios/tune.py), which use other runs and a calibration (seed 100) the study does not.
 
 ### 4a. Predicting a stop
 
-From 30 to 10 m/s under a slip controller at $a_y$ = 0, 2, 4 and 5.5 m/s², predicted from the calibrated model alone, and the line pressure at which the wheels lock. Mean and worst absolute error, %:
+From 30 to 10 m/s at $a_y$ = 0, 2, 4 and 5.5 m/s², with slip held at 0.12 by a controller that knows it exactly, so that only the tyre model differs; and the line pressure above which the wheels lock, which the tests check against simulated lock-up to 1 %. Mean / worst absolute error, %:
 
-| Model | stop, textbook | stop, off-formula | lock pressure, textbook | lock pressure, off-formula |
+<!-- table:stops_full -->
+| Model | stop, textbook | stop, other | lock pressure, textbook | lock pressure, other |
 |---|---:|---:|---:|---:|
-| PINN | 0.4 / 0.9 | 0.3 / 1.4 | 0.4 / 0.9 | 0.7 / 2.1 |
-| MLP (no physics) | 1.1 / 5.0 | 2.7 / 10.0 | 1.7 / 5.6 | 3.6 / 14.0 |
-| Batch fit: Pacejka, free cornering limit | 0.9 / 1.2 | 2.6 / 3.2 | 0.4 / 0.8 | 1.7 / 2.6 |
-| Batch fit: Pacejka | 0.8 / 1.5 | 3.6 / 7.5 | 0.3 / 1.0 | 3.8 / 7.8 |
-| Batch fit: friction circle | 6.1 / 12.2 | 4.6 / 10.3 | 9.0 / 13.7 | 5.6 / 10.9 |
-| Batch fit: one friction value | 7.0 / 12.7 | 6.5 / 17.6 | 9.0 / 14.7 | 8.4 / 22.9 |
-| PINN without cornering | 6.5 / 15.8 | 6.4 / 19.0 | 10.3 / 28.7 | 9.1 / 29.1 |
+| PINN | 0.5 / 1.0 | 0.5 / 1.8 | 0.5 / 1.2 | 0.9 / 1.9 |
+| Batch fit: Pacejka, free cornering limit | 1.0 / 1.2 | 2.9 / 4.4 | 0.4 / 0.7 | 2.0 / 3.6 |
+| Batch fit: Pacejka | 0.8 / 1.4 | 3.7 / 7.7 | 0.4 / 0.9 | 4.0 / 7.8 |
+| MLP (no physics) | 1.4 / 4.6 | 2.6 / 10.7 | 1.7 / 5.3 | 3.5 / 14.9 |
+| Batch fit: friction circle | 6.5 / 12.9 | 4.6 / 10.4 | 9.2 / 14.0 | 5.5 / 10.9 |
+| Batch fit: one friction value | 7.1 / 12.2 | 6.6 / 17.6 | 9.1 / 14.6 | 8.4 / 23.1 |
+| PINN without cornering | 6.7 / 14.9 | 6.5 / 19.0 | 9.5 / 28.3 | 9.4 / 30.1 |
+<!-- /table -->
 
-**MLP (no physics)** regresses friction on slip and lateral acceleration directly, with the brake gain from least squares. On average it does about as well as the formulas, but its worst cases come in hard cornering. On the tyre whose formula it knows, the Pacejka fit is about as good as the network. Off that formula it is wrong by up to 7.5 %, and still 3.2 % when its cornering limit is freed; the network stays within 1.4 %. The formula is fitted from four starting points with each equation weighted by its own noise, as the network is. Fitted without the weighting it does slightly better in the worst case (1.2 % and 7.5 %; 1.1 % and 3.0 % freed), which changes no conclusion. Cornering levels stay inside the calibrated range (7 and 6 m/s²).
+On the tyre whose formula it knows, the Pacejka fit is as good as the network. Off that formula it is wrong by up to 7.7 %, and still 4.4 % when its cornering limit is freed; the network stays within 1.8 %. The formula is fitted from four starting points with each equation weighted by its own noise, as the network is. The MLP regresses friction on slip and lateral acceleration with the brake gain from least squares; its worst cases come in hard cornering. Cornering levels stay inside the calibrated range (7 and 6 m/s²).
 
 ### 4b. Grip in use, live
 
-Six live methods see the same four sensors. Process noise for each filter was tuned by grid search on separate runs (`holdout.tune_filters`), on the textbook tyre. Error is the RMSE of the friction coefficient in use, mean of five calibrations × five noise draws.
+Seven live methods see the same four sensors. Each one's settings were tuned on its own by grid search on separate runs, pooled over both tyres (`python -m src.scenarios.tune filters`). Error is the RMSE of the friction coefficient in use, mean of five calibrations × five noise draws.
 
 Textbook tyre:
 
-| Condition | Batch fit | EKF, speed only | EKF, wheel torque | MLP | EKF + Pacejka | EKF + PINN |
-|---|---:|---:|---:|---:|---:|---:|
-| Nothing unusual | 0.122 | 0.111 | 0.036 | 0.028 | **0.015** | 0.017 |
-| Hill (0.08 rad) | 0.134 | 0.127 | 0.060 | 0.029 | **0.014** | 0.015 |
-| Headwind (12 m/s) | 0.119 | 0.109 | 0.036 | 0.028 | **0.017** | 0.019 |
-| Slow brakes (0.5 s) | 0.060 | 0.060 | 0.020 | 0.013 | **0.012** | 0.014 |
-| Cornering (5 m/s²) | 0.095 | 0.089 | 0.029 | 0.024 | 0.017 | **0.016** |
-| Slow brakes + cornering | 0.053 | 0.055 | 0.019 | **0.013** | 0.015 | 0.015 |
-| Faded pads (−20 %) | 0.106 | 0.098 | 0.055 | 0.126 | **0.014** | 0.017 |
+<!-- table:live_textbook -->
+| Condition | Batch fit | EKF, speed only | EKF, wheel torque | MLP | EKF + Pacejka | EKF + Pacejka, free limit | EKF + PINN |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Nothing unusual | 0.125 | 0.121 | 0.028 | 0.033 | **0.008** | 0.010 | 0.014 |
+| Hill (0.08 rad) | 0.137 | 0.133 | 0.063 | 0.033 | **0.008** | 0.009 | 0.012 |
+| Headwind (12 m/s) | 0.122 | 0.118 | 0.030 | 0.033 | **0.010** | **0.010** | 0.016 |
+| Slow brakes (0.5 s) | 0.061 | 0.057 | 0.017 | 0.015 | **0.009** | 0.010 | 0.011 |
+| Cornering (5 m/s²) | 0.098 | 0.094 | 0.023 | 0.026 | 0.012 | **0.010** | 0.012 |
+| Slow brakes + cornering | 0.053 | 0.049 | 0.016 | 0.012 | **0.011** | **0.011** | 0.012 |
+| Faded pads (−20 %) | 0.109 | 0.105 | 0.055 | 0.121 | **0.008** | 0.009 | 0.012 |
+<!-- /table -->
 
-Off-formula tyre:
+Other tyre:
 
-| Condition | Batch fit | EKF, speed only | EKF, wheel torque | MLP | EKF + Pacejka | EKF + PINN |
-|---|---:|---:|---:|---:|---:|---:|
-| Nothing unusual | 0.105 | 0.097 | 0.031 | 0.027 | 0.020 | **0.016** |
-| Hill (0.08 rad) | 0.121 | 0.117 | 0.058 | 0.029 | 0.021 | **0.014** |
-| Headwind (12 m/s) | 0.102 | 0.095 | 0.032 | 0.027 | 0.018 | **0.017** |
-| Slow brakes (0.5 s) | 0.055 | 0.056 | 0.019 | 0.015 | **0.014** | **0.014** |
-| Cornering (5 m/s²) | 0.085 | 0.082 | 0.027 | 0.023 | 0.034 | **0.018** |
-| Slow brakes + cornering | 0.050 | 0.054 | 0.019 | **0.012** | 0.029 | 0.017 |
-| Faded pads (−20 %) | 0.092 | 0.087 | 0.054 | 0.103 | 0.020 | **0.016** |
+<!-- table:live_other -->
+| Condition | Batch fit | EKF, speed only | EKF, wheel torque | MLP | EKF + Pacejka | EKF + Pacejka, free limit | EKF + PINN |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Nothing unusual | 0.108 | 0.104 | 0.024 | 0.027 | 0.017 | **0.010** | 0.016 |
+| Hill (0.08 rad) | 0.123 | 0.120 | 0.062 | 0.028 | 0.019 | **0.009** | 0.014 |
+| Headwind (12 m/s) | 0.105 | 0.101 | 0.027 | 0.027 | 0.016 | **0.010** | 0.018 |
+| Slow brakes (0.5 s) | 0.056 | 0.052 | 0.016 | 0.014 | 0.014 | **0.009** | 0.012 |
+| Cornering (5 m/s²) | 0.088 | 0.084 | 0.021 | 0.024 | 0.034 | **0.013** | 0.017 |
+| Slow brakes + cornering | 0.051 | 0.047 | 0.016 | 0.013 | 0.026 | **0.012** | 0.015 |
+| Faded pads (−20 %) | 0.095 | 0.090 | 0.052 | 0.104 | 0.019 | **0.007** | 0.012 |
+<!-- /table -->
 
 - **Batch fit** is a least-squares line through the last 0.25 s of speed.
 - **EKF, speed only** has the same two states as the EKF of §5, retuned: speed in, random-walk friction.
 - **EKF, wheel torque** adds wheel speed and pressure with no tyre model: friction from the torque balance, brake gain allowed to drift.
 - **MLP** maps 0.25 s of the four sensors to friction, trained on smoothed deceleration from the calibration runs.
-- **EKF + Pacejka** and **EKF + PINN** put the calibrated tyre inside the filter, with two more states: an unknown deceleration (hill, wind) and the brake gain, which is how a faded pad shows itself (`tests/test_wheel.py` requires it within 5 %).
+- **EKF + Pacejka**, **EKF + Pacejka, free limit** and **EKF + PINN** put the calibrated tyre inside the filter, with two more states: an unknown deceleration (hill, wind) and the brake gain, which is how a faded pad shows itself (`tests/test_wheel.py` requires it within 6 %). With the brakes off, measured pressure is only noise, so the brake gain holds still.
 
-The formula leads the PINN by up to 0.004 on its own tyre, and the PINN wins or ties every model-based row on the other one. The MLP has the lowest error in the slow-brakes-and-cornering row on both tyres. It fails on faded pads (0.126 and 0.103), because it learned a fixed relation between pressure and friction. On the off-formula tyre EKF + Pacejka loses to the torque balance in both cornering rows.
+The formula with a free cornering limit is the best live filter: lowest error in 10 of the 14 rows, with the circle-limited formula taking 4, all on the textbook tyre. The PINN's errors run from 0.011 to 0.018; it beats the circle-limited formula in 6 of 7 rows on the other tyre and in 0 of 7 on the textbook one. The MLP fails on faded pads (0.121 and 0.104), because it learned a fixed relation between pressure and friction.
 
 ### 4c. Closing the loop
 
-[`src/control/abs_loop.py`](../src/control/abs_loop.py) runs ABS on the simulated car. Controllers see noisy sensors at 200 Hz; a command reaches the valve 5 ms later and line pressure follows with a 20 ms lag. Slip is never measured. Each stop runs from 30 to 2 m/s. Extra distance is measured against a car whose tyre sits at its peak from the moment pressure can arrive. Mean of five calibrations × two noise draws, with time spent above 50 % slip in brackets.
+[`src/control/abs_loop.py`](../src/control/abs_loop.py) runs ABS on the simulated car. Controllers see noisy sensors at 200 Hz; a command reaches the valve 5 ms later and line pressure follows with a 20 ms lag. Slip is never measured. Each stop ends at 2 m/s. Extra distance counts from the press of the pedal, against a car whose tyre sits at its peak from the moment pressure can arrive. Each cell is the mean of ten runs (five calibrations × two noise draws); in brackets, the worst single run and the mean time above 50 % slip.
 
 Textbook tyre:
 
+<!-- table:control_textbook -->
 | Stop | No ABS | Rules | Slip PI | PINN control | Supervisor |
 |---|---:|---:|---:|---:|---:|
-| Gentle stop | **0.4 %** | 0.5 % | 0.5 % | **0.4 %** | **0.4 %** |
-| Panic stop | 96.5 % (6.44 s) | 8.7 % | 3.6 % (0.01 s) | **1.3 %** (0.05 s) | 1.4 % (0.05 s) |
-| Panic stop in a corner | 99.5 % (7.87 s) | 10.1 % | 3.1 % (0.02 s) | **1.1 %** (0.04 s) | 1.2 % (0.04 s) |
-| Corner starts mid-stop | 113.1 % (8.35 s) | 11.3 % | 4.5 % (0.03 s) | **1.4 %** (0.04 s) | 1.5 % (0.06 s) |
-| Faded pads, −20 % | 89.6 % (6.18 s) | 7.5 % | 3.5 % | **1.4 %** (0.07 s) | 1.5 % (0.08 s) |
-| Dry to wet at 1.2 s | doesn't stop | 15.1 % | 9.5 % (0.06 s) | 7.0 % (0.02 s) | **4.4 %** (0.11 s) |
-| Wet patch, 1.2 to 2.2 s | 95.4 % (6.97 s) | 25.7 % | 5.1 % (0.02 s) | 7.6 % | **3.1 %** (0.02 s) |
-| Wet patch, corner, faded pads | 90.7 % (7.12 s) | 26.4 % | 4.5 % | 5.5 % | **3.2 %** (0.08 s) |
+| Gentle stop | **0.5 %** (0.5; 0.00 s) | 0.7 % (0.7; 0.00 s) | 0.6 % (0.7; 0.00 s) | **0.5 %** (0.5; 0.00 s) | **0.5 %** (0.5; 0.00 s) |
+| Panic stop | 104.1 % (104.1; 6.44 s) | 6.0 % (7.8; 0.01 s) | 3.1 % (3.4; 0.01 s) | **0.9 %** (1.0; 0.06 s) | **0.9 %** (1.0; 0.06 s) |
+| Panic stop in a corner | 105.9 % (105.9; 7.87 s) | 7.5 % (8.7; 0.00 s) | 3.2 % (3.5; 0.02 s) | **0.7 %** (0.8; 0.04 s) | **0.7 %** (0.8; 0.05 s) |
+| Corner starts mid-stop | 120.6 % (120.6; 8.35 s) | 7.5 % (8.9; 0.02 s) | 4.5 % (5.0; 0.02 s) | **0.8 %** (0.9; 0.02 s) | **0.8 %** (0.9; 0.02 s) |
+| Faded pads, −20 % | 96.6 % (96.6; 6.18 s) | 5.8 % (7.0; 0.02 s) | 2.9 % (3.0; 0.00 s) | **0.9 %** (1.1; 0.08 s) | **0.9 %** (1.1; 0.09 s) |
+| Panic stop from 6 m/s | 94.1 % (94.1; 0.88 s) | 41.9 % (48.9; 0.11 s) | 18.6 % (21.3; 0.01 s) | **9.5 %** (15.5; 0.02 s) | **9.5 %** (15.5; 0.02 s) |
+| Cruise 8 s, then panic | 104.9 % (104.9; 6.05 s) | 7.0 % (8.7; 0.02 s) | 3.8 % (4.2; 0.01 s) | **1.1 %** (1.4; 0.04 s) | **1.1 %** (1.4; 0.04 s) |
+| Pedal lifted and pressed again | 80.9 % (80.9; 6.14 s) | 6.6 % (7.9; 0.03 s) | 3.2 % (3.4; 0.02 s) | **0.9 %** (1.0; 0.04 s) | **0.9 %** (1.0; 0.04 s) |
+| Dry to wet at 1.2 s | 191.8 % (191.8; 13.07 s) | 12.5 % (16.2; 0.23 s) | 10.0 % (10.4; 0.08 s) | **2.8 %** (3.2; 0.03 s) | 3.0 % (3.2; 0.03 s) |
+| Wet patch, 1.2 to 2.2 s | 101.9 % (101.9; 6.97 s) | 7.9 % (10.0; 0.02 s) | 4.7 % (4.9; 0.02 s) | **2.0 %** (2.2; 0.05 s) | 2.1 % (2.3; 0.05 s) |
+| Wet patch, corner, faded pads | 94.2 % (94.2; 7.16 s) | 8.3 % (9.6; 0.04 s) | 3.8 % (4.0; 0.00 s) | **1.8 %** (2.0; 0.07 s) | 2.0 % (2.2; 0.07 s) |
+| Onto ice at 0.6 s, from 14 m/s | 39.9 % (39.9; 10.72 s) | 44.0 % (48.4; 0.21 s) | 32.1 % (33.0; 0.35 s) | **25.6 %** (27.2; 0.18 s) | **25.6 %** (27.3; 0.18 s) |
+<!-- /table -->
 
-Off-formula tyre:
+Other tyre:
 
+<!-- table:control_other -->
 | Stop | No ABS | Rules | Slip PI | PINN control | Supervisor |
 |---|---:|---:|---:|---:|---:|
-| Gentle stop | **0.4 %** | 0.5 % | 0.5 % | **0.4 %** | **0.4 %** |
-| Panic stop | 49.2 % (5.33 s) | 8.4 % | 2.7 % | **0.8 %** | 1.1 % |
-| Panic stop in a corner | 50.4 % (6.35 s) | 9.4 % | 2.5 % (0.01 s) | **0.8 %** | **0.8 %** (0.02 s) |
-| Corner starts mid-stop | 58.9 % (7.29 s) | 12.4 % | 3.6 % | **1.0 %** | 1.3 % |
-| Faded pads, −20 % | 46.8 % (5.19 s) | 8.2 % | 2.6 % | **0.9 %** | 1.2 % |
-| Dry to wet at 1.2 s | doesn't stop | 11.7 % | 8.3 % (0.07 s) | 5.1 % (0.14 s) | **4.1 %** (0.11 s) |
-| Wet patch, 1.2 to 2.2 s | 57.6 % (5.94 s) | 17.5 % | 4.0 % | 4.1 % | **2.5 %** |
-| Wet patch, corner, faded pads | 53.1 % (5.87 s) | 22.3 % | 3.5 % | 3.4 % | **2.5 %** |
+| Gentle stop | **0.5 %** (0.5; 0.00 s) | 0.6 % (0.7; 0.00 s) | 0.6 % (0.7; 0.00 s) | **0.5 %** (0.5; 0.00 s) | **0.5 %** (0.5; 0.00 s) |
+| Panic stop | 52.4 % (52.4; 5.33 s) | 4.9 % (5.8; 0.00 s) | 2.5 % (2.7; 0.00 s) | **0.5 %** (0.6; 0.00 s) | **0.5 %** (0.6; 0.00 s) |
+| Panic stop in a corner | 53.2 % (53.2; 6.35 s) | 5.1 % (5.9; 0.00 s) | 2.7 % (2.9; 0.00 s) | **0.4 %** (0.6; 0.00 s) | **0.4 %** (0.6; 0.00 s) |
+| Corner starts mid-stop | 61.9 % (61.9; 7.29 s) | 6.7 % (8.5; 0.00 s) | 3.9 % (4.1; 0.01 s) | **0.5 %** (0.6; 0.00 s) | **0.5 %** (0.6; 0.00 s) |
+| Faded pads, −20 % | 49.8 % (49.8; 5.19 s) | 5.1 % (6.7; 0.00 s) | 2.1 % (2.3; 0.00 s) | **0.5 %** (0.6; 0.00 s) | **0.5 %** (0.6; 0.00 s) |
+| Panic stop from 6 m/s | 48.2 % (48.2; 0.73 s) | 23.0 % (30.5; 0.08 s) | 13.2 % (15.4; 0.00 s) | **2.2 %** (2.6; 0.00 s) | **2.2 %** (2.6; 0.00 s) |
+| Cruise 8 s, then panic | 52.9 % (52.9; 5.01 s) | 6.2 % (7.1; 0.00 s) | 3.0 % (3.3; 0.00 s) | **0.8 %** (0.9; 0.00 s) | **0.8 %** (0.9; 0.00 s) |
+| Pedal lifted and pressed again | 39.9 % (39.9; 5.10 s) | 5.4 % (6.2; 0.00 s) | 2.6 % (2.8; 0.01 s) | **0.6 %** (0.7; 0.00 s) | **0.6 %** (0.7; 0.00 s) |
+| Dry to wet at 1.2 s | 160.0 % (160.0; 12.69 s) | 11.2 % (12.8; 0.25 s) | 8.6 % (9.2; 0.09 s) | **2.3 %** (3.2; 0.04 s) | 2.5 % (3.4; 0.05 s) |
+| Wet patch, 1.2 to 2.2 s | 61.0 % (61.0; 5.94 s) | 7.0 % (8.4; 0.01 s) | 3.9 % (4.2; 0.00 s) | **1.3 %** (1.5; 0.00 s) | 1.4 % (1.6; 0.00 s) |
+| Wet patch, corner, faded pads | 54.2 % (54.2; 5.91 s) | 6.4 % (8.8; 0.01 s) | 2.8 % (3.0; 0.00 s) | **1.2 %** (1.3; 0.00 s) | 1.4 % (1.5; 0.00 s) |
+| Onto ice at 0.6 s, from 14 m/s | **24.1 %** (24.1; 10.43 s) | 38.9 % (45.4; 0.27 s) | 29.8 % (30.9; 0.32 s) | 27.6 % (32.0; 0.14 s) | 27.6 % (32.1; 0.15 s) |
+<!-- /table -->
 
 ![One stop with a wet patch](../results/abs_loop.png)
 
-- **Rules** dumps pressure when slip is high and rising, holds while the wheel recovers, returns quickly to most of the pressure that locked it and builds slowly.
+- **Rules** dumps pressure when slip is high and rising, holds while the wheel recovers, goes back to most of the pressure that locked it, then builds near that pressure and faster well above it.
 - **Slip PI** controls slip computed from the two raw speeds to 0.12.
-- **PINN control** commands the pressure that holds peak grip at the present lateral acceleration, $p = \mu_{\text{peak}}\thinspace \ell(a_y)\thinspace g\thinspace (Rm + I/R)/\hat K_b$, plus speed-scaled feedback on the filtered slip.
-- **Supervisor** watches the filter's normalised innovation (how far the sensors fall from what the tyre model predicts). When the road changes it hands over to slip PI, measures the new grip from the pressure in use, restarts the filter every 0.25 s with the learned or the rescaled tyre, and returns to PINN control once one of them fits.
+- **PINN control** commands the pressure that holds peak grip, $p = k\thinspace \mu_{\text{peak}}\thinspace \ell(a_y)\thinspace g\thinspace (Rm + (1-s)I/R)/\hat K_b$, plus speed-scaled feedback on the filtered slip. Its filter carries speed, wheel speed, the brake gain and $k$, the grip of this road against the calibrated one. The wheel equation fixes $k/\hat K_b$, which is what sets the pressure the tyre can take. When the sensors stop fitting the model, only $k$ is opened up: the road can change at once, the pads cannot. With the brakes off there is nothing to learn, and both hold still.
+- **Supervisor** passes the pedal through while it asks for less than the tyre can give, runs PINN control at the limit, and falls back to slip PI while $k$ is uncertain.
 
-Gains for every controller, and the supervisor's speed and pressure margins, come from grid searches on `tuning_stops`. The supervisor's structure was designed while looking at the stops above; the reported numbers use noise draws that played no part in that. Below 3 m/s the wheel locks briefly in some runs.
+The supervisor and PINN control agree to within 0.2 points on every stop from 30 m/s: the filter is within 0.1 of a new grip 0.02–0.07 s after the road changes, so slip PI runs for only 5–15 ms each time. On the roads that change, the supervisor's extra distance is at most 3.0 % (textbook) and 2.5 % (other), against 10.0 % and 8.6 % for slip PI. Its worst single run from 30 m/s is 3.4 %, with no wheel lock above 5 m/s.
+
+Two stops show the limits. Below about 5 m/s the wheel responds faster than a 5 ms delay and a 20 ms valve can follow, so slip can't be held at its peak: from 6 m/s the supervisor takes 9.5 % extra on the textbook tyre and up to 15.5 % in one run, against 18.6 % for slip PI. On ice the friction peak lies near a slip of 0.39, far beyond the tyre the network learned, so ABS at the learned slip gives up grip: 25.6 % extra on the textbook tyre against 39.9 % with the wheels locked, and 27.6 % against 24.1 % on the other.
+
+**Random stops.** 240 more, from `abs_loop.random_stop`: 5 to 36 m/s, one to three roads in turn (dry, wet, snow, ice), pads down to 75 %, and one time in three each a later pedal, a lighter pedal or a corner. Extra distance, shared out over the five textbook networks:
+
+<!-- table:random -->
+| 240 random stops | No ABS | Rules | Slip PI | PINN control | Supervisor |
+|---|---:|---:|---:|---:|---:|
+| mean | 84.8 % | 17.6 % | 10.7 % | **7.0 %** | **7.0 %** |
+| median | 95.9 % | 12.1 % | 7.3 % | **3.1 %** | 3.2 % |
+| 95th percentile | 182.2 % | 44.7 % | 29.4 % | 25.1 % | **24.9 %** |
+| worst | 312.5 % | 199.5 % | **53.6 %** | 91.5 % | 91.3 % |
+<!-- /table -->
+
+From 10 m/s up the supervisor averages 5.0 % (slip PI 8.5 %) and its worst stop, 30.1 %, is on ice. Its five worst stops all start below 6 m/s; the worst is a 2.2 m stop from 5.1 m/s that runs onto ice before it ends.
+
+The controllers' structure was designed while looking at the twelve stops above. Their gains and the supervisor's threshold come from the search in `tune.py` on eleven others, scored by mean extra distance; where that score is flat to 0.1 point, the middle of the flat range is used. The random stops played no part in either.
 
 ---
 
@@ -325,11 +363,11 @@ Normal force $N = mg$; friction force $F_f = \mu N$; aerodynamic drag $F_d = \tf
 
 $$m \frac{dv}{dt} \thickspace =\thickspace  -F_f - F_d \thickspace =\thickspace  -\mu m g \thickspace -\thickspace  \tfrac{1}{2} \rho C_d A v^2 \quad\Longrightarrow\quad \frac{dv}{dt} \thickspace =\thickspace  -\mu g \thickspace -\thickspace  K_{\text{drag}}\thinspace  v^2.$$
 
-`K_DRAG` is defined once in [`src/physics/wheel.py`](../src/physics/wheel.py) as $\tfrac{1}{2}\rho C_d A / m = 0.4 / 1500 = 2.667\times10^{-4}$ m⁻¹, and every model, estimator, training set, tool and the C++ port import it. That gives 0.21 m/s² of drag deceleration at 28 m/s against 8.8 m/s² of tire friction: aero drag is a ~2 % correction at road speeds.
+`K_DRAG` is defined once in [`src/physics/wheel.py`](../src/physics/wheel.py) as $\tfrac{1}{2}\rho C_d A / m = 0.4 / 1500 = 2.667\times10^{-4}$ m⁻¹. Estimators, training sets, tools and the C++ port use it; the wheel simulator takes the same $k$ and $m$ from the car's parameters. That gives 0.21 m/s² of drag deceleration at 28 m/s against 8.8 m/s² of tire friction: aero drag is a ~2 % correction at road speeds.
 
 ### Tire slip model
 
-Slip ratio $s = (R\omega - v)/v$. Two friction models are implemented in [`src/physics/wheel.py`](../src/physics/wheel.py):
+Slip ratio $s = 1 - R\omega/v$, positive when braking. Two friction models are implemented in [`src/physics/wheel.py`](../src/physics/wheel.py):
 
 - `mu_exponential(s, μ_max, C)` — saturating ablation, $\mu(s) = \mu_{\max}(1 - e^{-Cs})$. Monotone, no peak.
 - `mu_pacejka(s, B, C, D, E)` — **default ground truth**. Pacejka 1989 magic formula, rises → peak → falls.
@@ -338,7 +376,7 @@ Slip ratio $s = (R\omega - v)/v$. Two friction models are implemented in [`src/p
 
 ### Numerical integration
 
-- Euler (baseline), RK4 (default), SciPy adaptive (`solve_ivp`).
+- RK4 throughout.
 - [`tests/test_rk4_order.py`](../tests/test_rk4_order.py) verifies 4th-order convergence against a closed-form solution.
 - The slip-aware model uses an **inline** RK4 in `wheel.simulate` rather than the generic helper in `solvers/rk4.py`, because a time-varying slip schedule makes the ODE non-autonomous. Each stage must sample $s(t)$ at $t$, $t + dt/2$ and $t + dt$; the generic autonomous helper samples only at the step start and silently degrades to 1st order.
 
@@ -356,7 +394,7 @@ For the EKF the state is $x = [v, \mu]^T$ with μ modelled as a random walk. Onl
 
 ## Reproducibility
 
-`python reproduce.py --all` regenerates every estimation figure from seeded inputs (about 6 minutes for the wheel study on a 10-core M5) and re-bakes the C++ weights header, so `tools/parity_check.py` stays valid. It asserts nothing, so the guarantees live in CI:
+`python reproduce.py --all` regenerates every estimation figure from seeded inputs (about 8 minutes for the wheel study on a 10-core M5) and re-bakes the C++ weights header, so `tools/parity_check.py` stays valid. It asserts nothing, so the guarantees live in CI:
 
 | job | what it catches |
 |---|---|

@@ -1,6 +1,6 @@
 # Corrections
 
-Every defect that moved, or could have moved, a published number in this repo, with what it moved and how it was found. Section numbers (§) refer to [RESULTS.md](RESULTS.md); in C1–C7, §3c, §4 and the PINN-B and PINN-C networks are the ones C8 replaced, kept in the `archive-v1` tag.
+Every defect that moved, or could have moved, a published number in this repo, with what it moved and how it was found. Section numbers (§) refer to [RESULTS.md](RESULTS.md); in C1–C7, §3c, §4 and the PINN-B and PINN-C networks are the ones C8 replaced, kept in the `archive-v1` tag. C9 covers what replaced them.
 
 | | what was wrong | what it moved |
 |---|---|---|
@@ -12,6 +12,7 @@ Every defect that moved, or could have moved, a published number in this repo, w
 | [C6](#c6--a-shape-prior-that-was-standing-in-for-an-under-weighted-anchor) | A shape prior standing in for an under-weighted anchor | PINN-B mean \|Δμ(s)\| 0.045 → 0.015, worst brake-ramp RMSE 4.4 % → 3.1 % |
 | [C7](#c7--two-inspection-fixes-that-moved-published-numbers) | Inspection fixes (smoother, RNG) shipped without re-running the pipeline | Small shifts across §1, §3 and §4; §4a headers relabelled |
 | [C8](#c8--the-mismatch-study-answered-the-wrong-question) | Pressure scaled friction at a given slip; PINN inputs built from the truth; PINNs not estimating from the run; scores set by a noisy start | PINN-B, PINN-C and the mismatch study replaced by one network and a held-out comparison |
+| [C9](#c9--a-review-of-the-wheel-dynamics-study) | Learned friction not zero at zero slip; a brake gain that drifted while coasting; false road-change alarms; a better formula left out; averages published as limits | Every number in §3c and §4; the live ranking and the ABS claims |
 
 An audit in August 2026 found three defects in the results (C1-C3) and one test that held the first of them in place (C4). A second pass in September 2026 found two latent traps that had not yet fired (C5), one shape prior standing in for a mis-weighted constraint (C6), and that the tooling written to prevent C1 and C2 from recurring was not actually wired into CI — see [Reproducibility](RESULTS.md#reproducibility) for what runs now. A formal inspection later that month closed eight minor defects, two of which moved published numbers without the pipeline being re-run (C7). All are fixed; each has a dedicated commit with the full analysis. They are documented here rather than quietly patched, because two of the first three were invisible in the outputs, the third was actively protected by a passing test, and the last two had no symptom at all.
 
@@ -72,7 +73,7 @@ The 1D problem is well posed — $\mu(s)$ is the only unknown, so the ODE residu
 
 `test_sweep_qualitative_ranking` asserted `means["NN (FrictionNet)"] > 0.10` — it *required* the MLP's mean error to exceed 10 %, which was only true because of C1. CI was green precisely because the bug was present, and correcting the physics turned the suite red.
 
-A test written by reading off current behaviour pins that behaviour whether or not it is correct. The replacement asserts a physical invariant instead: `test_no_method_is_broken_at_nominal` requires every estimator to be under 5 % RMSE when no effect is active, and would have failed on the original code from the first run.
+A test written by reading off current behaviour pins that behaviour whether or not it is correct. The replacement asserts a physical invariant instead: `test_no_method_is_broken_at_nominal` required every estimator to be under 5 % RMSE when no effect is active, and would have failed on the original code from the first run. It went with the study it belonged to (C8); `tests/test_estimator.py` and `test_every_live_method_is_sound` in `tests/test_wheel.py` now hold each estimator and each committed network to its noise floor.
 
 ## C5 — Two latent traps, found by audit, closed before either fired
 
@@ -223,6 +224,31 @@ Found in November 2026 while merging the brake-aware and cornering-aware network
 **The scores were mostly a noisy start.** That one reading carries the sensor's noise. At the two settings behind the headlines it was off by 0.67 m/s (τ = 0.15 s) and 0.52 m/s (n = 0.40). From the exact speed, the worst cases are 1.3 % and 0.6 % rather than 3.1 % and 1.9 %.
 
 **The fix.** The wheel is simulated, pressure acts through its torque, slip is worked out from noisy wheel speed and speed, lateral acceleration is used in m/s², and every model is calibrated on the same logs and tested on runs it has not seen (§3c, §4). PINN-B, PINN-C, their datasets and the mismatch study are removed. The result that survives in kind: a product of two factors needs one exact anchor that binds in both the loss and the data.
+
+## C9 — A review of the wheel-dynamics study
+
+A review of everything C8 introduced, on the day it was published. Numbers are from commit `6142ae9` unless marked "now".
+
+**The tyre.** The network was asked for $\mu(0)=0$ with a penalty too weak to bind, so all ten published networks had $\mu(0)$ = 0.022–0.045: up to 0.44 m/s² of braking, and 49 rad/s² of wheel acceleration, on a wheel that was only rolling. Both $\mu(0)=0$ and $\ell(0)=1$ are now exact by construction.
+
+**The filter.** Measured pressure was treated as an exact input. With the brakes off it is only noise, and the brake gain drifted from 40 to about 10 in 20 s of coasting, even with the true tyre. No published stop coasted. Below 5 bar the brakes now count as off and the gain holds still.
+
+**The supervisor.** On roads that never changed it declared a change in 130 of 400 panic stops. Once below 3 m/s it froze a fraction of the pressure and never left that mode: 87 % extra distance from 4 m/s, and no ABS at all on a second stop with the same object. After a real road change the filter could diverge, and the averages used to find the new grip still held the old road. The filter now estimates the road's grip itself, and the alarm only opens that one state. The low-speed mode is gone, and so is the one that released a wheel running away, which only ever added distance (from 6 m/s, 18.4 % extra against 9.5 % without it). In 1,620 stops on unchanging roads (six stops, six networks, 45 noise draws each) it declared a change in 5, and none took more than 1.4 % extra.
+
+**The comparison.**
+
+- The live table left out the Pacejka formula with a free cornering limit, although it was fitted on the same logs. It beats the PINN in every row on the tyre the PINN was said to win.
+- One set of filter noise, tuned for the PINN, served all the tyre filters. Each is now tuned on its own.
+- Half the calibration runs were driven by a controller on the simulator's exact slip. They now use noisy speeds.
+- "Lock pressure" left out the wheel's inertia and was compared with itself; it was 2.6 % below where the simulated wheels lock. It is now within 0.1 %.
+- Stops ended at the next 10 ms sample, worth up to 0.17 points.
+- The rule-based ABS never cleared its memory after a pedal lift (+119 % distance), was tuned without any road that recovers, and its search stopped at the edge of its grid. Its wet-patch rows were about twice as bad as they needed to be.
+
+**The claims.** "Within 5.1 %" was a maximum over two-run averages; single published runs reached 5.66 %. Wheels were said to lock only below 3 m/s and locked up to 5.4 m/s. Results now keep every run, and `worst` is over runs.
+
+**The simulator.** The tyre made no force at negative slip, so a coasting wheel never slowed with the car. Pressure and cornering were sampled once per step, which made the fourth-order integrator first-order when they moved. The wet tyre used the dry cornering limit.
+
+**The tests.** Nothing checked the committed networks, six of the estimators, hills or wind. CI's quick mode skipped the code that writes the figures, the weights and the results. A test that took the maximum of a list ignored NaN. All are covered now, and the tables in the docs are written from the results file and held to it by a test.
 
 ---
 
