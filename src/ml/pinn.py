@@ -20,7 +20,6 @@ from src.physics.wheel import (
     DEFAULTS,
     PACEJKA_DRY,
     mu_pacejka,
-    ramp_slip,
     simulate,
     sweep_slip,
 )

@@ -1,6 +1,5 @@
 import matplotlib
 import matplotlib.pyplot as plt
-import numpy as np
 
 def plot(t, v_true, v_obs=None, v_fit=None):
 

@@ -2,16 +2,18 @@
 
     m v'  = -F - k v^2 - m g sin(grade)
     I w'  =  R F - Kb p
-    F     =  m g cos(grade) mu(s) sqrt(1 - (a_y / (g D))^2),   s = 1 - R w / v
+    F     =  m g cos(grade) mu(s) lat(a_y),   s = 1 - R w / v
 
 Line pressure follows the commanded pressure with a first-order lag `tau`. The
 tyre force depends on slip and cornering only: slow brakes delay the torque, so
-they delay the slip. All four wheels are lumped into one.
+they delay the slip. The force takes the sign of the slip, so a rolling wheel
+follows the car. All four wheels are lumped into one.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import cached_property
 
 import numpy as np
@@ -28,19 +30,15 @@ SENSOR_NOISE = {"v": 0.15, "w": 0.3, "p": 1.0, "ay": 0.15}   # m/s, rad/s, bar, 
 
 @dataclass(frozen=True)
 class Tyre:
-    """Friction = mu(s) * lat(a_y)."""
+    """Friction = mu(|s|) lat(a_y), with the sign of the slip."""
     name: str
-    mu: callable
-    lat: callable
+    mu: Callable
+    lat: Callable
 
     def __call__(self, s, a_y):
-        return self.mu(s) * self.lat(a_y)
+        return np.sign(s) * self.mu(np.abs(s)) * self.lat(a_y)
 
     @cached_property
-    def peak_mu(self) -> float:
-        return self.peak[1]
-
-    @property
     def peak(self) -> tuple[float, float]:
         s = np.linspace(0.0, 0.4, 4001)
         m = self.mu(s)
@@ -61,22 +59,38 @@ OFF_FORMULA = Tyre("off-formula", lambda s: 0.857 * (1 - np.exp(-33.822 * np.asa
                    lambda a: _ellipse(a, 6.8, 3.0))
 
 
-def ay_range(tyre: Tyre) -> float:
-    """Largest lateral acceleration the calibration runs reach, m/s^2."""
-    return 7.0 if tyre is TEXTBOOK else 6.0
+# Largest lateral acceleration the calibration runs reach on each tyre, m/s^2.
+AY_RANGE = {TEXTBOOK.name: 7.0, OFF_FORMULA.name: 6.0}
+
+
+def holding_pressure(mu: float, kb: float, slip: float, car: dict = CAR) -> float:
+    """Line pressure (bar) that holds friction `mu` at a steady `slip`.
+
+    The wheel slows with the car, so its inertia takes part of the brake torque:
+    Kb p = R F - I w' with F = m g mu and w' = -(1 - slip) F / (m R).
+    """
+    return mu * car["g"] * (car["R"] * car["m"] + (1.0 - slip) * car["I"] / car["R"]) / kb
+
+
+def lock_pressure(tyre: Tyre, kb: float, a_y: float, car: dict = CAR) -> float:
+    """Line pressure above which the wheels lock."""
+    s, mu = tyre.peak
+    return holding_pressure(mu * float(np.squeeze(tyre.lat(a_y))), kb, s, car)
 
 
 @dataclass
 class Plan:
     """What the driver and the road do in one run.
 
-    Give either `pressure(t)` (bar) or `slip_ref(t)`; the second runs a slip
-    controller, as ABS does.
+    Give either `pressure(t)` (bar) or `slip_ref(t)`. The second runs a slip controller,
+    as ABS does: on noisy speeds at 200 Hz if `sensor_seed` is set, otherwise on the
+    exact slip at every step.
     """
     v0: float
-    a_y: callable
-    pressure: callable | None = None
-    slip_ref: callable | None = None
+    a_y: Callable
+    pressure: Callable | None = None
+    slip_ref: Callable | None = None
+    sensor_seed: int | None = None
     tau: float = 0.02
     grade: float = 0.0
     wind: float = 0.0
@@ -93,59 +107,65 @@ class Run:
     ay: np.ndarray
     F: np.ndarray
     s: np.ndarray
-    tau: float = 0.0
-    meta: dict = field(default_factory=dict)
 
 
-def simulate(plan: Plan, tyre=TEXTBOOK, kb: float = CAR["Kb"], car: dict = CAR) -> Run:
+def simulate(plan: Plan, tyre=TEXTBOOK, kb: float | None = None, car: dict = CAR) -> Run:
     """RK4 at 0.5 ms, logged at 100 Hz until the car slows to V_STOP."""
     m, g, k, R, I = car["m"], car["g"], car["k"], car["R"], car["I"]
     N = m * g * np.cos(plan.grade)
-    kb = kb * plan.pad
+    kb = (car["Kb"] if kb is None else kb) * plan.pad
     dt = DT_LOG / SUBSTEPS
+    tau = max(plan.tau, dt)                  # a shorter lag than the step is instantaneous
     x = np.array([plan.v0, plan.v0 / R, 0.0])
-    integral = 0.0
+    rng = None if plan.sensor_seed is None else np.random.default_rng(plan.sensor_seed)
+    hold, kp, ki = (1, 900.0, 2500.0) if rng is None else (round(0.005 / dt), 350.0, 3000.0)
+    integral, held = 0.0, 0.0
     log = []
 
     def force(v, w, ay):
-        return N * float(tyre(min(max(1.0 - R * w / v, 0.0), 1.0), ay))
+        return N * float(tyre(min(max(1.0 - R * w / v, -1.0), 1.0), ay))
 
     def rhs(x, cmd, ay):
         v, w, p = x
         F = force(v, w, ay)
         wd = (R * F - kb * p) / I
-        if w <= 0.0 and wd < 0.0:
+        if w <= 0.0 and wd < 0.0:            # locked: the brake holds the wheel
             wd = 0.0
         vd = -F / m - (k / m) * (v + plan.wind) ** 2 - g * np.sin(plan.grade)
-        return np.array([vd, wd, (cmd - p) / plan.tau])
+        return np.array([vd, wd, (cmd - p) / tau])
+
+    def command(t):
+        return min(max(plan.pressure(t), 0.0), P_MAX)
 
     for i in range(int(round(plan.t_final / DT_LOG))):
         t = i * DT_LOG
         ay = float(plan.a_y(t))
-        s = min(max(1.0 - R * x[1] / x[0], 0.0), 1.0)
-        log.append((t, x[0], x[1], x[2], ay, force(x[0], x[1], ay), s))
+        log.append((t, x[0], x[1], x[2], ay, force(x[0], x[1], ay), min(max(1.0 - R * x[1] / x[0], -1.0), 1.0)))
         for j in range(SUBSTEPS):
             tj = t + j * dt
-            ay = float(plan.a_y(tj))
+            ay = [float(plan.a_y(tj + c * dt)) for c in (0.0, 0.5, 1.0)]
             if plan.slip_ref is None:
-                cmd = plan.pressure(tj)
+                cmd = [command(tj + c * dt) for c in (0.0, 0.5, 1.0)]
             else:
-                e = plan.slip_ref(tj) - (1.0 - R * x[1] / x[0])
-                integral = float(np.clip(integral + e * dt, -0.2, 0.2))
-                cmd = 900.0 * e + 2500.0 * integral
-            cmd = min(max(cmd, 0.0), P_MAX)
-            k1 = rhs(x, cmd, ay)
-            k2 = rhs(x + 0.5 * dt * k1, cmd, ay)
-            k3 = rhs(x + 0.5 * dt * k2, cmd, ay)
-            k4 = rhs(x + dt * k3, cmd, ay)
+                if j % hold == 0:
+                    v, w = x[0], x[1]
+                    if rng is not None:
+                        v, w = v + rng.normal(0, SENSOR_NOISE["v"]), w + rng.normal(0, SENSOR_NOISE["w"])
+                    e = plan.slip_ref(tj) - (1.0 - R * w / v)
+                    integral = float(np.clip(integral + e * hold * dt, -P_MAX / ki, P_MAX / ki))
+                    held = min(max(kp * e + ki * integral, 0.0), P_MAX)
+                cmd = [held] * 3
+            k1 = rhs(x, cmd[0], ay[0])
+            k2 = rhs(x + 0.5 * dt * k1, cmd[1], ay[1])
+            k3 = rhs(x + 0.5 * dt * k2, cmd[1], ay[1])
+            k4 = rhs(x + dt * k3, cmd[2], ay[2])
             x = x + dt / 6.0 * (k1 + 2 * k2 + 2 * k3 + k4)
             x[1] = max(x[1], 0.0)
             if x[0] <= V_STOP:
                 break
         if x[0] <= V_STOP:
             break
-    c = np.array(log).T
-    return Run(*c, tau=plan.tau)
+    return Run(*np.array(log).T)
 
 
 def sense(run: Run, rng: np.random.Generator, noise: dict = SENSOR_NOISE) -> Run:

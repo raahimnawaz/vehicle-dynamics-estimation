@@ -12,9 +12,7 @@ slip ratio s) lives in `src/physics/wheel.py` and has a different signature:
     model.dvdt(v, mu, g, k)        # constant-mu scalar, positional args
 
 The two are deliberately distinct because the constant-mu fitters (`Batch`,
-`EKF`, `FrictionNet`) operate on this simpler model — the whole point of the
-model-mismatch study in `src/scenarios/mismatch.py` is to see what happens
-when those constant-mu estimators meet the slip-aware Pacejka truth.
+`EKF`, `FrictionNet`) operate on this simpler model.
 
 `src/simulation/run_sim.py::simulate` builds on this version. The wheel-physics
 forward roll uses the inline RK4 in `wheel.simulate` because it needs to

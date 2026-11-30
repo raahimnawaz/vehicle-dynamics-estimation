@@ -11,8 +11,10 @@ by asking the two equations of motion to hold at once:
     v'  + mu(s) lat(a_y) g + K v^2            = 0    (car)
     I w' - R m g mu(s) lat(a_y) + Kb p        = 0    (wheel)
 
-The product mu * lat leaves one scale free; lat(0) = 1 fixes it. Pressure enters
-the wheel equation, so a slow brake needs no correction to the tyre.
+Two facts are built into the network: no slip gives no force, mu(0) = 0, and no
+cornering costs no grip, lat(0) = 1. The second separates the two factors, since the
+data only show their product. Pressure enters the wheel equation, so a slow brake
+needs no correction to the tyre.
 """
 
 from __future__ import annotations
@@ -23,7 +25,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from src.physics.braking import CAR, DT_LOG, SENSOR_NOISE, TEXTBOOK, Plan, Run, Tyre, ay_range, sense, simulate
+from src.physics.braking import AY_RANGE, CAR, DT_LOG, SENSOR_NOISE, TEXTBOOK, Plan, Run, Tyre, lock_pressure, sense, simulate
+from src.physics.wheel import K_DRAG
 
 V_MIN = 6.0      # below this, speed noise dominates slip
 
@@ -80,9 +83,11 @@ def build_logs(runs: list[Run], truth: list[Run] | None = None, noise: float = 1
 
 
 def calibration_plans(seed: int = 0, n_runs: int = 24, corner: str = "mixed", tyre: Tyre = TEXTBOOK) -> list[Plan]:
-    """Half the runs sweep slip through the peak, half hold pressure below the limit."""
+    """Half the runs sweep slip through the peak, half hold pressure below the limit.
+
+    The sweeps come from a slip controller on its own noisy speeds."""
     rng = np.random.default_rng(1000 + seed)
-    hi = ay_range(tyre)
+    hi = AY_RANGE[tyre.name]
     plans = []
     for i in range(n_runs):
         ay0, ay1 = 0.0, 0.0
@@ -102,11 +107,9 @@ def calibration_plans(seed: int = 0, n_runs: int = 24, corner: str = "mixed", ty
         if i % 2 == 0:
             s_max, dur_s = rng.uniform(0.22, 0.32), rng.uniform(2.0, 3.0)
             plans.append(Plan(v0, lat, slip_ref=lambda t, m=s_max, d=dur_s: m * min(max(t - 0.2, 0) / d, 1.0),
-                              tau=rng.uniform(0.012, 0.02)))
+                              sensor_seed=5000 + 100 * seed + i, tau=rng.uniform(0.012, 0.02)))
         else:
-            a_max = max(abs(ay0), abs(ay1))
-            limit = CAR["R"] * CAR["m"] * CAR["g"] * tyre.peak[1] * float(tyre.lat(a_max)) / CAR["Kb"]
-            lv = rng.uniform(0.4, 0.92, 3) * limit
+            lv = rng.uniform(0.4, 0.92, 3) * lock_pressure(tyre, CAR["Kb"], max(ay0, ay1))
             plans.append(Plan(v0, lat, pressure=lambda t, lv=lv: 0.0 if t < 0.2 else float(lv[min(int((t - 0.2) / 1.2), 2)]),
                               tau=rng.uniform(0.02, 0.3)))
     return plans
@@ -141,23 +144,28 @@ def _mlp(h: int = 32) -> nn.Sequential:
 
 
 class WheelPINN(nn.Module):
-    def __init__(self, use_lateral: bool = True):
+    """Each curve is a network minus its value at zero, so mu(0) = 0 and lat(0) = 1 hold
+    exactly. `anchored=False` drops the second, for the ablation."""
+
+    def __init__(self, use_lateral: bool = True, anchored: bool = True):
         super().__init__()
         self.mu_head, self.lat_head = _mlp(), _mlp()
         self.log_kb = nn.Parameter(torch.log(torch.tensor(25.0)))
-        self.use_lateral = use_lateral
+        self.use_lateral, self.anchored = use_lateral, anchored
 
     @property
     def kb(self):
         return self.log_kb.exp()
 
     def mu(self, s):
-        return 1.1 * torch.sigmoid(self.mu_head(s.reshape(-1, 1))).squeeze(-1)
+        h = self.mu_head(s.abs().reshape(-1, 1)).squeeze(-1) - self.mu_head(torch.zeros(1, 1)).squeeze()
+        return torch.sign(s) * h
 
     def lat(self, ay):
         if not self.use_lateral:
             return torch.ones_like(ay)
-        return 1.05 * torch.sigmoid(self.lat_head((ay.abs() / CAR["g"]).reshape(-1, 1))).squeeze(-1)
+        h = self.lat_head((ay.abs() / CAR["g"]).reshape(-1, 1)).squeeze(-1)
+        return 1.0 + (h - self.lat_head(torch.zeros(1, 1)).squeeze()) if self.anchored else 1.5 * torch.sigmoid(h)
 
     def forward(self, s, ay):
         return self.mu(s) * self.lat(ay)
@@ -166,32 +174,30 @@ class WheelPINN(nn.Module):
 def residuals(net, b):
     """Both equations of motion, in m/s^2."""
     f = net(b["s"], b["ay"]) * CAR["g"]
-    car = b["dv"] + f + CAR["k"] / CAR["m"] * b["v"] ** 2
+    car = b["dv"] + f + K_DRAG * b["v"] ** 2
     wheel = (CAR["I"] * b["dw"] + net.kb * b["p"]) / (CAR["R"] * CAR["m"]) - f
     return car, wheel
 
 
-def train(logs: Logs, seed: int = 0, epochs: int = 4000, lr: float = 5e-3, w_anchor: float = 50.0,
-          use_wheel: bool = True, use_lateral: bool = True) -> WheelPINN:
+def train(logs: Logs, seed: int = 0, epochs: int = 4000, lr: float = 5e-3, use_wheel: bool = True,
+          use_lateral: bool = True, anchored: bool = True) -> WheelPINN:
     torch.manual_seed(seed)
-    net = WheelPINN(use_lateral)
+    net = WheelPINN(use_lateral, anchored)
     b = {k: torch.tensor(getattr(logs, k), dtype=torch.float32) for k in ("v", "s", "p", "ay", "dv", "dw")}
     opt = torch.optim.Adam(net.parameters(), lr=lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs, eta_min=lr / 50)
-    zero = torch.zeros(1)
     wc, ww = 1.0, 1.0
     for e in range(epochs):
         opt.zero_grad()
         car, wheel = residuals(net, b)
         if e in (epochs // 4, epochs // 2):      # weight each equation by its own noise
             wc, ww = 1 / float(car.detach().var()), 1 / float(wheel.detach().var())
-            n = wc + ww; wc, ww = 2 * wc / n, 2 * ww / n
-        loss = wc * car.pow(2).mean() + 2.0 * net.mu(zero).pow(2).mean()
+            n = wc + ww
+            wc, ww = 2 * wc / n, 2 * ww / n
+        loss = wc * car.pow(2).mean()
         if use_wheel:
             loss = loss + ww * wheel.pow(2).mean()
-        if use_lateral:
-            loss = loss + w_anchor * (net.lat(zero) - 1).pow(2).mean()
         loss.backward()
-        opt.step(); sched.step()
-    net.stats = {"car_rms": float(car.detach().std()), "wheel_rms": float(wheel.detach().std()), "wc": wc, "ww": ww}
+        opt.step()
+        sched.step()
     return net
