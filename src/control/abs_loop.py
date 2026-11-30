@@ -1,43 +1,62 @@
-"""Closed-loop braking: four controllers and a supervisor that picks between them.
+"""Closed-loop braking: ABS controllers and a supervisor that picks between them.
 
-The controller sees noisy (v, w, p, a_y) at 200 Hz, its command reaches the valve 5 ms
-later, and line pressure follows with a 20 ms lag. Slip is never measured.
+A controller sees noisy (v, w, p, a_y) at 200 Hz. Its command reaches the valve 5 ms
+later and line pressure follows with a 20 ms lag. Slip is never measured. Gains and
+thresholds come from `src/scenarios/tune.py`, on stops that are not in the comparison.
 """
 
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 
-from src.physics.braking import CAR, P_MAX, SENSOR_NOISE, TEXTBOOK, Tyre
+from src.physics.braking import CAR, P_MAX, SENSOR_NOISE, TEXTBOOK, Tyre, holding_pressure, _ellipse
 from src.physics.wheel import K_DRAG, PACEJKA_WET, mu_pacejka
-from src.scenarios.holdout import Model, tyre_filter
+from src.scenarios.holdout import P_ON, S_MAX, Filter, Model
 
 G, M, R, I = CAR["g"], CAR["m"], CAR["R"], CAR["I"]
 DT, RATE, DELAY, TAU = 5e-4, 200, 0.005, 0.02
-V_END = 2.0
-WET = Tyre("wet", lambda s: mu_pacejka(s, **PACEJKA_WET), TEXTBOOK.lat)
+V_END = 2.0              # m/s; a stop ends here, and ABS hands back to the pedal below it
 
 
-@dataclass
-class Stop:
-    """One braking event. `road(t)` and `pad(t)` may change during it."""
-    name: str
-    v0: float = 30.0
-    demand: callable = lambda t: 140.0 if t > 0.15 else 0.0
-    a_y: callable = lambda t: 0.0
-    road: callable = lambda t: TEXTBOOK
-    pad: float = 1.0
-    t_max: float = 12.0
+def _pacejka_road(name: str, **c) -> Tyre:
+    return Tyre(name, lambda s: mu_pacejka(s, **c), lambda a: _ellipse(a, G * c["D"], 2.0))
+
+
+WET = _pacejka_road("wet", **PACEJKA_WET)
+SNOW = _pacejka_road("snow", B=5.0, C=2.0, D=0.3, E=1.0)
+ICE = _pacejka_road("ice", B=4.0, C=2.0, D=0.1, E=1.0)
+
+
+# What `python -m src.scenarios.tune controllers` prints to use.
+DEFAULTS = {
+    "rules": {"hi": 0.11, "lo": 0.4, "dump": 2500.0, "build": 160.0, "keep": 0.95},
+    "pi": {"kp": 650.0, "ki": 8000.0, "ref": 0.12},
+    "pinn": {"kp": 600.0, "ki": 400.0},
+    "filter": {"q": (2e-4, 50.0, 0.01, 1e-5), "alarm": 6.0, "reopen": 0.2},
+    "supervisor": {"sd_max": 0.12},
+}
 
 
 # --- controllers ----------------------------------------------------------------
 
-# Gains come from grid searches on `tuning_stops`, scored like the test stops.
+class Controller:
+    """`step` maps (time, sensors, pedal pressure) to a pressure command; `run` sets `dt`."""
+    name, mode = "", ""
+    dt = 1.0 / RATE
 
-class Driver:
+    def step(self, t: float, z: np.ndarray, demand: float) -> float:
+        raise NotImplementedError
+
+
+def raw_slip(z: np.ndarray) -> float:
+    return 1 - R * z[1] / max(z[0], 1.0)
+
+
+class Driver(Controller):
     """No ABS: the pedal goes straight to the wheel."""
     name = "No ABS"
     mode = "driver"
@@ -46,208 +65,219 @@ class Driver:
         return demand
 
 
-class Rules:
-    """Threshold ABS: dump when slip is high, hold while the wheel recovers, then return
-    quickly to most of the pressure that locked it and build slowly from there."""
+class Rules(Controller):
+    """Threshold ABS. Dump when slip is high and rising, hold while the wheel recovers, go
+    back to most of the pressure that locked it, then build: slowly near that pressure,
+    quickly above it, where the road must have improved."""
     name = "Rules"
     mode = "rules"
+    FOLLOW, FAST = 3000.0, 300.0         # bar/s: following the pedal, and well below the limit
 
-    def __init__(self, hi=0.11, lo=0.095, dump=2500.0, build=10.0, keep=0.95):
-        self.hi, self.lo, self.dump, self.build, self.keep = hi, lo, dump, build, keep
+    def __init__(self, **params):
+        p = {**DEFAULTS["rules"], **params}
+        self.hi, self.lo, self.dump, self.build, self.keep = (p[k] for k in ("hi", "lo", "dump", "build", "keep"))
         self.p, self.p_lock, self.state = 0.0, None, "build"
         self.buf, self.prev = deque(maxlen=3), 0.0
 
     def step(self, t, z, demand):
-        self.buf.append(1 - R * z[1] / max(z[0], 1.0))
+        self.buf.append(raw_slip(z))
         s = float(np.mean(self.buf))
         rising, self.prev = s >= self.prev, s
-        if self.state != "dump" and s > self.hi and rising:
-            self.p_lock, self.state = max(z[2], 5.0), "dump"
+        if demand < P_ON:                                  # pedal released: start afresh
+            self.p_lock, self.state = None, "build"
+        elif self.state != "dump" and s > self.hi and rising:
+            self.p_lock, self.state = max(z[2], P_ON), "dump"
         elif self.state == "dump" and not rising:
             self.state = "hold"
         elif self.state == "hold" and s < self.lo:
             self.state = "build"
             self.p = max(self.p, self.keep * self.p_lock)
         if self.p_lock is None:
-            self.p = min(demand, self.p + 3000.0 / RATE)      # first application: follow the pedal
+            rate = self.FOLLOW
+        elif self.state == "build":
+            rate = self.build if self.p < 1.1 * self.p_lock else self.FAST
         else:
-            rate = {"dump": -self.dump, "hold": 0.0, "build": self.build}[self.state]
-            self.p = float(np.clip(self.p + rate / RATE, 0.0, demand))
+            rate = -self.dump if self.state == "dump" else 0.0
+        self.p = float(np.clip(self.p + rate * self.dt, 0.0, demand))
         return self.p
 
 
-class SlipPI:
+class SlipPI(Controller):
     """Proportional-integral control of slip computed from the two raw speeds."""
     name = "Slip PI"
     mode = "slip PI"
 
-    def __init__(self, kp=500.0, ki=8000.0, ref=0.12):
-        self.kp, self.ki, self.ref, self.i = kp, ki, ref, 0.0
+    def __init__(self, **params):
+        p = {**DEFAULTS["pi"], **params}
+        self.kp, self.ki, self.ref, self.i = p["kp"], p["ki"], p["ref"], 0.0
 
     def step(self, t, z, demand):
-        e = self.ref - (1 - R * z[1] / max(z[0], 1.0))
+        e = self.ref - raw_slip(z)
         u = self.kp * e + self.i
-        if not (u > demand and e > 0):             # no wind-up against the pedal
-            self.i = float(np.clip(self.i + self.ki * e / RATE, 0.0, P_MAX))
+        if not (u > demand and e > 0):                     # no wind-up against the pedal
+            self.i = float(np.clip(self.i + self.ki * e * self.dt, 0.0, P_MAX))
         return min(max(u, 0.0), demand)
 
 
-class Scaled:
-    """A calibrated tyre with its grip multiplied by `k`."""
+class GripFilter(Filter):
+    """State (v, w, kb, k): a calibrated tyre whose grip is scaled by k; input (p, a_y).
 
-    def __init__(self, tyre):
-        self.tyre, self.k = tyre, 1.0
+    The wheel equation fixes k / kb, which is what sets the pressure the tyre can take.
+    The road can change at once but the pads cannot, so when the sensors stop fitting
+    (`alarm`), only k is opened up. With the brakes off there is nothing to learn about
+    either: kb and k hold still, and the speeds follow the sensors, engine or not.
+    """
+    ROLLING = np.array([1.0, 20.0, 0.0, 0.0])            # process noise with the brakes off
 
-    def __call__(self, s, a_y):
-        return self.k * self.tyre(s, a_y)
+    def __init__(self, model: Model, v0: float, w0: float, dt: float, **params):
+        p = {**DEFAULTS["filter"], **params}
+        tyre = model.tyre
+
+        def f(x, u):
+            mu = x[3] * float(tyre(min(max(1 - R * x[1] / x[0], -S_MAX), S_MAX), u[1]))
+            p = u[0] if u[0] > P_ON else 0.0
+            return np.array([-mu * G - K_DRAG * x[0] ** 2, (R * M * G * mu - x[2] * p) / I, 0.0, 0.0])
+        super().__init__(f, [0, 1], [v0, w0, model.kb, 1.0], [0.05, 0.1, 25.0, 0.05 ** 2], p["q"],
+                         [SENSOR_NOISE["v"] ** 2, SENSOR_NOISE["w"] ** 2], dt, 2)
+        self.kb0, self.alarm, self.reopen = model.kb, p["alarm"], p["reopen"]
+        self.nis_avg, self.quiet = 2.0, 0.0
+        self.dt = dt
+
+    def noise(self, u):
+        return self.q if u[0] > P_ON else self.ROLLING
+
+    def step(self, z: np.ndarray, u: np.ndarray) -> None:
+        braking = u[0] > P_ON
+        self.predict(u)
+        if not braking:                                  # no covariance with the speeds, so no update
+            self.P[:2, 2:] = self.P[2:, :2] = 0.0
+        self.update(z[:2])
+        self.nis_avg = self.nis_avg + min(self.dt / 0.03, 1.0) * (min(self.nis, 100.0) - self.nis_avg) if braking else 2.0
+        self.quiet = max(self.quiet - self.dt, 0.0)
+        if self.nis_avg > self.alarm and self.quiet == 0.0 and self.x[0] > 4.0:
+            self.P[3, 3] += self.reopen ** 2
+            self.P[0, 0] += self.R[0, 0]
+            self.P[1, 1] += self.R[1, 1]
+            self.nis_avg, self.quiet = 2.0, 0.1
+        self.x[2] = min(max(self.x[2], 0.3 * self.kb0), 2.0 * self.kb0)
+        self.x[3] = min(max(self.x[3], 0.05), 1.5)
+
+    @property
+    def slip(self) -> float:
+        return 1 - R * self.x[1] / self.x[0]
+
+    @property
+    def grip_sd(self) -> float:
+        return float(np.sqrt(self.P[3, 3]))
 
 
-class TyreControl:
+class TyreControl(Controller):
     """Slip control built on the learned tyre.
 
-    The filter estimates slip and brake gain; the learned curves give the pressure that
+    The filter estimates slip, pads and grip; the learned curves give the pressure that
     holds peak grip at this cornering level. Feedback trims the rest, scaled by speed
     because the wheel responds faster as the car slows.
     """
     name = "PINN control"
     mode = "PINN"
 
-    def __init__(self, model: Model, kp=600.0, ki=800.0):
-        self.tyre = Scaled(model.tyre)
-        self.model, self.kp, self.ki = Model(model.name, self.tyre, model.kb), kp, ki
+    def __init__(self, model: Model, filter_args: dict | None = None, **params):
+        p = {**DEFAULTS["pinn"], **params}
+        self.model, self.kp, self.ki, self.filter_args = model, p["kp"], p["ki"], filter_args or {}
         self.s_ref, self.mu_peak = model.tyre.peak
-        self.flt, self.u, self.i = None, (0.0, 0.0), 0.0
-        self.nis = 2.0
+        self.flt, self.u, self.i = None, None, 0.0
 
-    def estimate(self, z):
-        if self.flt is None:
-            self.flt = tyre_filter(self.model, z[0], z[1], dt=1.0 / RATE)
-            self.flt.n_sub, self.flt.dt = 2, 0.5 / RATE
-            self.flt.Q = self.flt.Q * (0.5 / RATE) / (1.0 / RATE / 5)
+    def estimate(self, z) -> float:
+        u = np.array([z[2], z[3]])
+        if self.flt is None or self.flt.dt != self.dt:
+            self.flt = GripFilter(self.model, z[0], z[1], self.dt, **self.filter_args)
         else:
-            self.flt.predict(self.u)
-            e = z[:2] - self.flt.H @ self.flt.x
-            S = self.flt.H @ self.flt.P @ self.flt.H.T + self.flt.R
-            self.nis += 0.05 * (float(e @ np.linalg.solve(S, e)) - self.nis)
-            self.flt.update(z[:2])
-        self.u = (z[2], z[3])
-        return 1 - R * self.flt.x[1] / self.flt.x[0]
+            self.flt.step(z, 0.5 * (self.u + u))           # mean input over the step
+        self.u = u
+        return self.flt.slip
 
-    def restart(self, z, kb, k=1.0):
-        self.tyre.k = k
-        self.flt.x = np.array([z[0], z[1], 0.0, kb])
-        self.flt.P = np.diag([0.02, 0.1, 0.02, 1.0])
-        self.nis = 4.0
-
-    def limit(self, ay):
-        """Pressure that holds peak friction, wheel inertia included."""
-        mu = self.tyre.k * self.mu_peak * float(np.squeeze(self.tyre.tyre.lat(ay)))
-        return mu * G * (R * M + I / R) / max(self.flt.x[3], 5.0)
+    def limit(self, a_y: float) -> float:
+        """Pressure that holds peak friction on this road, at this cornering level."""
+        mu = self.flt.x[3] * self.mu_peak * float(self.model.tyre.lat(a_y))
+        return holding_pressure(mu, self.flt.x[2], self.s_ref)
 
     def step(self, t, z, demand, s=None):
         s = self.estimate(z) if s is None else s
         e = self.s_ref - s
         u = self.limit(z[3]) + self.kp * self.flt.x[0] / 20 * e + self.i
-        if not (u > demand and e > 0):
-            self.i = float(np.clip(self.i + self.ki * e / RATE, -40.0, 40.0))
+        if not (u > demand and e > 0) and not (u < 0 and e < 0):
+            self.i = float(np.clip(self.i + self.ki * e * self.dt, -80.0, 80.0))
         return min(max(u, 0.0), demand)
 
 
-class Supervisor:
+class Supervisor(Controller):
     """Chooses the controller for the moment.
 
-    driver    the pedal asks for less than the tyre can give
-    PINN      at the limit and the learned tyre explains the sensors
-    slip PI   at the limit but it does not (the road changed)
-    PINN, rescaled   the learned tyre, with its grip rescaled to the new road, explains them again
-    release   the wheel is running away: cut pressure until it recovers
-    low speed slip is too noisy to control: learned pressure limit with a margin
+    driver          the pedal asks for less than the tyre can give, or the car is nearly stopped
+    PINN            at the limit, with the grip the tyre was calibrated at
+    PINN, rescaled  at the limit, with a grip the filter has re-estimated
+    slip PI         at the limit while the filter works out a new grip
     """
     name = "Supervisor"
+    MODES = ("driver", "PINN", "PINN, rescaled", "slip PI")
 
-    def __init__(self, model: Model, tyre_args: dict, pi_args: dict, nis_hi=6.0, nis_lo=3.0, v_low=3.0, margin=(0.92, 0.7)):
-        self.tc, self.pi = TyreControl(model, **tyre_args), SlipPI(**pi_args)
-        self.nis_hi, self.nis_lo, self.v_low, self.margin = nis_hi, nis_lo, v_low, margin
-        self.mode, self.valid, self.retest, self.last = "driver", True, 0.0, 0.0
-        self.buf, self.p_avg, self.s_avg, self.grip = deque(maxlen=3), 0.0, 0.0, 1.0
+    def __init__(self, model: Model, tyre_args: dict | None = None, pi_args: dict | None = None, **params):
+        p = {**DEFAULTS["supervisor"], **params}
+        self.tc, self.pi = TyreControl(model, **(tyre_args or {})), SlipPI(**(pi_args or {}))
+        self.sd_max, self.mode = p["sd_max"], "driver"
 
-    def flt_v(self):
-        return self.tc.flt.x[0]
+    def choose(self, z, demand) -> str:
+        flt = self.tc.flt
+        if flt.x[0] < V_END:
+            return "driver"
+        if flt.grip_sd >= self.sd_max:
+            return "slip PI"
+        share, most = (0.92, 0.10) if self.mode == "driver" else (0.80, 0.06)
+        if flt.slip < most and demand <= share * self.tc.limit(z[3]):
+            return "driver"
+        return "PINN" if abs(flt.x[3] - 1.0) < 0.1 else "PINN, rescaled"
 
     def step(self, t, z, demand):
+        self.tc.dt = self.pi.dt = self.dt
         s = self.tc.estimate(z)
-        self.p_avg += (z[2] - self.p_avg) / (0.3 * RATE)
-        self.s_avg += (1 - R * z[1] / max(z[0], 1.0) - self.s_avg) / (0.3 * RATE)
-        self.buf.append(1 - R * z[1] / max(z[0], 1.0))
-        raw = float(np.mean(self.buf))
-        # is the learned tyre still the tyre under the car?
-        if self.valid:
-            self.kb = 0.98 * getattr(self, "kb", self.tc.model.kb) + 0.02 * self.tc.flt.x[3]
-            if self.tc.nis > self.nis_hi:
-                self.valid, self.retest = False, t
-                self.kb_last = self.kb
-        elif t - self.retest > 0.25:
-            # ask again with a fresh filter: does the tyre now explain the sensors?
-            if self.tc.nis < self.nis_lo:
-                self.valid = True
-            else:
-                # alternate between the learned grip and the grip seen since the change
-                k = 1.0 if self.tc.tyre.k != 1.0 else float(np.clip(self.grip, 0.2, 1.5))
-                self.tc.restart(z, self.kb_last, k)
-                self.retest = t
-        if not self.valid:
-            # pressure says how hard the tyre is working, the learned curve how hard it would
-            used = self.kb_last * self.p_avg / (G * (R * M + I / R))
-            full = float(self.tc.tyre.tyre(float(np.clip(self.s_avg, 0.02, 0.35)), z[3]))
-            self.grip = used / max(full, 0.05)
-        prev = self.mode
-        if prev == "low speed" or (self.flt_v() < self.v_low and prev != "driver"):
-            mode = "low speed"
-        elif raw > 0.30 or (prev == "release" and raw > 0.15):
-            mode = "release"
-        elif prev == "driver" and self.valid and demand <= 0.92 * self.tc.limit(z[3]):
-            mode = "driver"
-        elif prev != "driver" and self.valid and demand <= 0.80 * self.tc.limit(z[3]) and raw < 0.06:
-            mode = "driver"
-        else:
-            mode = "slip PI" if not self.valid else "PINN" if self.tc.tyre.k == 1.0 else "PINN, rescaled"
-        # bumpless transfer: the incoming controller starts from the present pressure
-        if mode != prev:
-            p_now = z[2]
-            if mode == "slip PI":
-                self.pi.i = float(np.clip(p_now - self.pi.kp * (self.pi.ref - raw), 0.0, P_MAX))
-            elif mode.startswith("PINN"):
-                self.tc.i = 0.0
-        self.mode = mode
-        if mode == "driver":
-            cmd = demand
-        elif mode.startswith("PINN"):
-            cmd = self.tc.step(t, z, demand, s)
-        elif mode == "slip PI":
-            cmd = self.pi.step(t, z, demand)
-        elif mode == "release":
-            cmd = 0.0
-        else:
-            if mode != prev:
-                self.low = self.margin[0] * self.tc.limit(z[3]) if self.valid else self.margin[1] * self.p_avg
-            cmd = min(self.low, demand)
-        self.last = cmd
-        return cmd
+        prev, self.mode = self.mode, self.choose(z, demand)
+        if self.mode == "slip PI" and prev != "slip PI":   # start from the present pressure
+            self.pi.i = float(np.clip(z[2] - self.pi.kp * (self.pi.ref - raw_slip(z)), 0.0, P_MAX))
+        elif self.mode.startswith("PINN") and not prev.startswith("PINN"):
+            self.tc.i = 0.0
+        if self.mode == "driver":
+            return demand
+        return self.pi.step(t, z, demand) if self.mode == "slip PI" else self.tc.step(t, z, demand, s)
 
 
 # --- the loop -------------------------------------------------------------------
 
-def run(stop: Stop, ctrl, seed: int = 0, delay: float = DELAY, rate: int = RATE) -> dict:
+@dataclass
+class Stop:
+    """One braking event. `demand` (bar), `a_y` and `road` are functions of time."""
+    name: str
+    v0: float = 30.0
+    demand: Callable = lambda t: 140.0 if t > 0.15 else 0.0
+    a_y: Callable = lambda t: 0.0
+    road: Callable = lambda t: TEXTBOOK
+    pad: float = 1.0
+    t_max: float = 14.0
+
+
+def run(stop: Stop, ctrl: Controller, seed: int = 0, delay: float = DELAY, rate: int = RATE) -> dict:
+    """Drive one stop. Distance and lock time (slip above 50 %; `locked_fast` above 5 m/s)
+    count from the first press of the pedal."""
     rng = np.random.default_rng(seed)
     nz = [SENSOR_NOISE[k] for k in ("v", "w", "p", "ay")]
     every, n_delay = int(round(1 / rate / DT)), int(round(delay / DT))
+    ctrl.dt = every * DT
     x = np.array([stop.v0, stop.v0 / R, 0.0])
     queue = deque([0.0] * n_delay)
-    cmd, dist, locked, log = 0.0, 0.0, 0.0, []
+    cmd, dist, locked, locked_fast, pressed, log = 0.0, 0.0, 0.0, 0.0, False, []
     kb = CAR["Kb"] * stop.pad
 
     def rhs(x, c, tyre, ay):
-        F = M * G * float(tyre(min(max(1 - R * x[1] / x[0], 0.0), 1.0), ay))
+        F = M * G * float(tyre(min(max(1 - R * x[1] / x[0], -1.0), 1.0), ay))
         wd = (R * F - kb * x[2]) / I
         if x[1] <= 0.0 and wd < 0.0:
             wd = 0.0
@@ -256,11 +286,13 @@ def run(stop: Stop, ctrl, seed: int = 0, delay: float = DELAY, rate: int = RATE)
     for k in range(int(stop.t_max / DT)):
         t = k * DT
         tyre, ay = stop.road(t), float(stop.a_y(t))
+        pressed = pressed or stop.demand(t) > 0
         if k % every == 0:
             z = np.array([x[0], x[1], x[2], ay]) + rng.normal(0, 1, 4) * nz
             cmd = float(np.clip(ctrl.step(t, z, float(stop.demand(t))), 0.0, P_MAX))
-            s = 1 - R * x[1] / x[0]
-            log.append((t, x[0], R * x[1], s, x[2], cmd, getattr(ctrl, "mode", "")))
+            if not np.isfinite(cmd):
+                raise FloatingPointError(f"{type(ctrl).__name__} commanded {cmd} at {t:.3f} s")
+            log.append((t, x[0], R * x[1], 1 - R * x[1] / x[0], x[2], cmd, ctrl.mode))
         queue.append(cmd)
         c = queue.popleft()
         k1 = rhs(x, c, tyre, ay)
@@ -269,51 +301,97 @@ def run(stop: Stop, ctrl, seed: int = 0, delay: float = DELAY, rate: int = RATE)
         k4 = rhs(x + DT * k3, c, tyre, ay)
         x = x + DT / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
         x[1] = max(x[1], 0.0)
-        dist += x[0] * DT
-        locked += DT * (1 - R * x[1] / x[0] > 0.5)
+        if pressed:
+            dist += x[0] * DT
+            if 1 - R * x[1] / x[0] > 0.5:
+                locked += DT
+                locked_fast += DT * (x[0] > 5.0)
         if x[0] <= V_END:
             break
-    return {"dist": dist, "locked": locked, "time": t, "log": log, "stopped": bool(x[0] <= V_END)}
+    return {"dist": float(dist), "locked": float(locked), "locked_fast": float(locked_fast), "log": log, "stopped": bool(x[0] <= V_END)}
 
 
-def best_possible(stop: Stop) -> float:
-    """Distance if the tyre sat at its peak from the moment the pressure could arrive."""
-    v, d, p = stop.v0, 0.0, 0.0
+def best_possible(stop: Stop, delay: float = DELAY, rate: int = RATE) -> float:
+    """Distance with the tyre at its peak as soon as the pressure can be there.
+
+    For a pedal held down once pressed: the quasi-static wheel ignores spin-up energy.
+    """
+    every, n_delay = int(round(1 / rate / DT)), int(round(delay / DT))
+    queue = deque([0.0] * n_delay)
+    v, d, p, cmd, pressed = stop.v0, 0.0, 0.0, 0.0, False
     for k in range(int(stop.t_max / DT)):
         t = k * DT
-        p += (float(stop.demand(t)) - p) * DT / TAU
-        tyre, ay = stop.road(t), float(stop.a_y(t))
-        f = min(tyre.peak_mu * float(tyre.lat(ay)), CAR["Kb"] * stop.pad * p / (M * G * (R + I / (R * M))))
-        v -= (f * G + K_DRAG * v * v) * DT
-        d += v * DT
+        pressed = pressed or stop.demand(t) > 0
+        if k % every == 0:
+            cmd = float(stop.demand(t))
+        queue.append(cmd)
+        p += (queue.popleft() - p) * DT / TAU
+        s, mu = stop.road(t).peak
+        mu *= float(stop.road(t).lat(float(stop.a_y(t))))
+        mu *= min(1.0, p / holding_pressure(mu, CAR["Kb"] * stop.pad, s))
+        v -= (mu * G + K_DRAG * v * v) * DT
+        if pressed:
+            d += v * DT
         if v <= V_END:
             break
     return d
 
 
+def extra(stop: Stop, result: dict) -> float:
+    """Distance beyond the best possible, %."""
+    return 100 * (result["dist"] / best_possible(stop) - 1)
+
+
 # --- the stops ------------------------------------------------------------------
 
 def stops(dry: Tyre = TEXTBOOK) -> list[Stop]:
-    out = [
-        Stop("Gentle stop", demand=lambda t: 45.0 if t > 0.15 else 0.0),
-        Stop("Panic stop"),
-        Stop("Panic stop in a corner", a_y=lambda t: 5.0),
-        Stop("Corner starts mid-stop", a_y=lambda t: float(np.clip((t - 1.0) / 0.5, 0, 1) * 6.0)),
-        Stop("Faded pads, -20 %", pad=0.8),
-        Stop("Dry to wet at 1.2 s", road=lambda t: dry if t < 1.2 else WET),
-        Stop("Wet patch, 1.2 to 2.2 s", road=lambda t: WET if 1.2 < t < 2.2 else dry),
-        Stop("Wet patch, corner, faded pads", a_y=lambda t: 3.0, pad=0.8, road=lambda t: WET if 1.0 < t < 1.8 else dry),
+    """The comparison. `road` defaults to `dry` throughout."""
+    def between(a, b):
+        return lambda t: WET if a < t < b else dry
+    flat = lambda t: dry
+    return [
+        Stop("Gentle stop", demand=lambda t: 45.0 if t > 0.15 else 0.0, road=flat),
+        Stop("Panic stop", road=flat),
+        Stop("Panic stop in a corner", a_y=lambda t: 5.0, road=flat),
+        Stop("Corner starts mid-stop", a_y=lambda t: float(np.clip((t - 1.0) / 0.5, 0, 1) * 6.0), road=flat),
+        Stop("Faded pads, -20 %", pad=0.8, road=flat),
+        Stop("Panic stop from 6 m/s", v0=6.0, road=flat),
+        Stop("Cruise 8 s, then panic", demand=lambda t: 140.0 if t > 8.0 else 0.0, road=flat, t_max=22.0),
+        Stop("Pedal lifted and pressed again", demand=lambda t: 140.0 if 0.15 < t < 1.2 or t > 1.6 else 0.0, road=flat),
+        Stop("Dry to wet at 1.2 s", road=between(1.2, np.inf)),
+        Stop("Wet patch, 1.2 to 2.2 s", road=between(1.2, 2.2)),
+        Stop("Wet patch, corner, faded pads", a_y=lambda t: 3.0, pad=0.8, road=between(1.0, 1.8)),
+        Stop("Onto ice at 0.6 s, from 14 m/s", v0=14.0, road=lambda t: dry if t < 0.6 else ICE, t_max=30.0),
     ]
-    for s in out[:5]:
-        s.road = lambda t: dry
-    return out
 
 
 def tuning_stops() -> list[Stop]:
-    return [Stop("", v0=27.0), Stop("", v0=33.0, a_y=lambda t: 3.0), Stop("", v0=25.0, pad=0.9),
-            Stop("", v0=28.0, road=lambda t: TEXTBOOK if t < 0.9 else WET)]
+    """What the gains are tuned on: other speeds and times, the textbook tyre."""
+    def between(a, b):
+        return lambda t: WET if a < t < b else TEXTBOOK
+    return [
+        Stop("dry", v0=27.0), Stop("corner", v0=33.0, a_y=lambda t: 3.5), Stop("pads", v0=25.0, pad=0.88),
+        Stop("slow start", v0=9.0), Stop("cruise", v0=24.0, demand=lambda t: 140.0 if t > 4.0 else 0.0, t_max=18.0),
+        Stop("wet from 0.9 s", v0=28.0, road=between(0.9, np.inf)), Stop("wet to 1.0 s", v0=26.0, road=between(0.0, 1.0)),
+        Stop("wet patch", v0=32.0, road=between(0.8, 1.5)),
+        Stop("snow from 0.7 s", v0=18.0, road=lambda t: TEXTBOOK if t < 0.7 else SNOW, t_max=20.0),
+        Stop("snow to 1.2 s", v0=22.0, road=lambda t: SNOW if t < 1.2 else TEXTBOOK, t_max=20.0),
+        Stop("lift", v0=29.0, demand=lambda t: 140.0 if 0.15 < t < 0.9 or t > 1.1 else 0.0),
+    ]
 
 
-def score(make, stops_, seeds=(900, 901)) -> float:
-    """Mean excess distance over the best possible, %."""
-    return float(np.mean([100 * (run(s, make(), k)["dist"] / best_possible(s) - 1) for s in stops_ for k in seeds]))
+def random_stop(seed: int) -> Stop:
+    """A stop nobody chose: 5 to 36 m/s, one to three roads in turn, pads down to 75 %. One
+    time in three each, a later pedal, a lighter pedal, and a corner that takes up to half
+    the grip of the slipperiest road."""
+    r = np.random.default_rng(seed)
+    roads = [(TEXTBOOK, WET, SNOW, ICE)[i] for i in r.choice(4, int(r.integers(1, 4)), p=(0.5, 0.3, 0.15, 0.05))]
+    change = np.sort(r.uniform(0.3, 4.0, len(roads) - 1))
+
+    def sometimes(lo, hi, otherwise):
+        x = float(r.uniform(lo, hi))
+        return x if r.random() < 1 / 3 else otherwise
+    press, pedal = sometimes(0.2, 6.0, 0.15), sometimes(20.0, 140.0, 140.0)
+    a_y = sometimes(0.0, 0.5 * G * min(x.peak[1] for x in roads), 0.0)
+    return Stop(f"random {seed}", float(r.uniform(5.0, 36.0)), lambda t: pedal if t > press else 0.0, lambda t: a_y,
+                lambda t: roads[int(np.searchsorted(change, t))], float(r.uniform(0.75, 1.05)), t_max=120.0)

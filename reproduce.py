@@ -1,13 +1,15 @@
-"""Regenerate every figure shown in the README.
+"""Regenerate the figures and numbers in README.md and docs/RESULTS.md.
 
 Usage:
     python reproduce.py            # synthetic benchmark only
     python reproduce.py --real     # also run real-telemetry pipeline
-    python reproduce.py --wheel    # the single PINN: recovery, ablations, held-out tests
+    python reproduce.py --wheel    # the single PINN: recovery, ablations, held-out tests, ABS
     python reproduce.py --all      # everything
-    python reproduce.py --all --quick   # one seed per study; does not overwrite results
+    python reproduce.py --all --quick   # the wheel study on one seed, written to a scratch folder
 
-Outputs land in results/. Synthetic runs are seeded so numbers match the README.
+Outputs land in results/, and the networks in models/ and cpp/include/vd/pinn_weights.h.
+Only the wheel study honours --quick; the other stages rewrite their files. Everything is
+seeded. After a full run, `python tools/docs_tables.py` writes the tables into the docs.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 
 import matplotlib
 matplotlib.use("Agg")
@@ -27,7 +30,6 @@ from src.data.telemetry import extract_braking_event, load_csv, resample_uniform
 from src.estimation.kalman import VehicleEKF
 from src.estimation.optimize import estimate
 from src.ml.pinn import (
-    PacejkaNet,
     evaluate_curve,
     evaluate_pacejka_curve,
     generate_dataset,
@@ -44,6 +46,7 @@ from src.physics.wheel import (
 )
 DEFAULTS_K = DEFAULTS["k"]
 DEFAULTS_M = DEFAULTS["m"]
+from src.physics.braking import AY_RANGE
 from src.scenarios.adversarial import biased_sensor, clean_sensor, dropout_sensor, mu_step
 from src.scenarios import wheel_study
 from src.scenarios.runner import run_scenario
@@ -397,29 +400,7 @@ def _style(ax, title, xlabel, ylabel=None):
         s.set_visible(False)
 
 
-def _summary(held: list[dict]) -> dict:
-    out = {}
-    for tyre in wheel_study.TYRES:
-        rows = [r for r in held if r["tyre"] == tyre]
-        models = {}
-        for m in rows[0]["errors"]:
-            stop = np.array([[abs(x[0]) for x in r["stopping"][m].values()] for r in rows])
-            lock = np.array([[abs(x[1]) for x in r["stopping"][m].values()] for r in rows])
-            models[m] = {**{k: float(np.mean([r["errors"][m][k] for r in rows])) for k in ("mu", "lat", "kb")},
-                         "stop_mean": float(stop.mean()), "stop_worst": float(stop.max()),
-                         "lock_mean": float(lock.mean()), "lock_worst": float(lock.max())}
-        tracking = {e: {k: float(np.mean([r["tracking"][e][k] for r in rows])) for k in rows[0]["tracking"][e]}
-                    for e in rows[0]["tracking"]}
-        control = {s: {c: {"extra": float(np.mean([r["control"][s][c][0] for r in rows])),
-                           "worst": float(np.max([r["control"][s][c][0] for r in rows])),
-                           "locked": float(np.mean([r["control"][s][c][1] for r in rows])),
-                           "stopped": all(r["control"][s][c][2] for r in rows)} for c in rows[0]["control"][s]}
-                   for s in rows[0]["control"]}
-        out[tyre] = {"models": models, "tracking": tracking, "control": control}
-    return out
-
-
-def _wheel_figures(held, summary):
+def _wheel_figures(held, summary, out):
     from src.scenarios import holdout as H
     from src.ml.wheel_pinn import WheelPINN
     plt.style.use("dark_background")
@@ -433,7 +414,7 @@ def _wheel_figures(held, summary):
             net.load_state_dict(r["state"])
             nets.append(H.from_net(net, "PINN").tyre)
         c = TYRE_COLOUR[name]
-        s, a = np.linspace(0, 0.3, 200), np.linspace(0, wheel_study.ay_range(tyre), 200)
+        s, a = np.linspace(0, 0.3, 200), np.linspace(0, AY_RANGE[name], 200)
         for ax, x, f in ((axes[0], s, "mu"), (axes[1], a, "lat")):
             for j, n in enumerate(nets):
                 ax.plot(x, getattr(n, f)(x), color=c, linewidth=2 if j == 0 else 0.8,
@@ -458,23 +439,21 @@ def _wheel_figures(held, summary):
     axes[2].grid(axis="y", visible=False)
     axes[2].tick_params(axis="y", colors=INK)
     axes[2].legend(frameon=False, labelcolor=INK, fontsize=9, loc="upper right", bbox_to_anchor=(1.0, 0.62))
-    fig.savefig(os.path.join(RESULTS, "wheel_pinn.png"), dpi=160, facecolor=SURFACE)
+    fig.savefig(os.path.join(out, "wheel_pinn.png"), dpi=160, facecolor=SURFACE)
     plt.close(fig)
 
 
-MODE_COLOUR = {"driver": "#6f6e6a", "PINN": "#3987e5", "slip PI": "#d95926", "PINN, rescaled": "#199e70",
-               "release": "#e8e6e3", "low speed": "#a8a6a0"}
+MODE_COLOUR = {"driver": "#6f6e6a", "PINN": "#3987e5", "slip PI": "#d95926", "PINN, rescaled": "#199e70"}
 
 
-def _control_figure(state):
+def _control_figure(state, out):
     from src.control import abs_loop as A
     from src.ml.wheel_pinn import WheelPINN
     from src.scenarios import holdout as H
     net = WheelPINN()
     net.load_state_dict(state)
-    pinn = H.from_net(net, "PINN")
-    stop = next(s for s in A.stops() if s.name.startswith("Wet patch, 1.2"))
-    r = A.run(stop, A.Supervisor(pinn, {}, {}), 1)
+    stop = next(s for s in A.stops() if s.name == "Wet patch, 1.2 to 2.2 s")
+    r = A.run(stop, A.Supervisor(H.from_net(net, "PINN")), 1)
     t, v, w, s, p, cmd = (np.array([row[i] for row in r["log"]], dtype=float) for i in range(6))
     modes = [row[6] for row in r["log"]]
     fig, ax = plt.subplots(3, 1, figsize=(11, 6.4), sharex=True, gridspec_kw={"height_ratios": [1, 1, 0.22]})
@@ -497,43 +476,53 @@ def _control_figure(state):
         while j < len(t) and modes[j] == modes[k]:
             j += 1
         a, b = t[k], t[j - 1] + 1.0 / A.RATE
-        ax[2].barh(0, b - a, left=a, height=1, color=MODE_COLOUR[modes[k]], edgecolor=SURFACE, linewidth=1)
+        ax[2].barh(0, b - a, left=a, height=1, color=MODE_COLOUR[modes[k]], linewidth=0)
         if b - a > 0.25:
             ax[2].text((a + b) / 2, 0, modes[k], color="#ffffff", ha="center", va="center", fontsize=9)
         k = j
     ax[2].set_ylim(-0.5, 0.5)
+    ax[2].legend(handles=[plt.Rectangle((0, 0), 1, 1, color=c, label=m) for m, c in MODE_COLOUR.items()], frameon=False, labelcolor=INK,
+                 fontsize=9, ncol=len(MODE_COLOUR), loc="upper right", bbox_to_anchor=(1.01, -0.34), handlelength=1.0)
     fig.tight_layout()
-    fig.savefig(os.path.join(RESULTS, "abs_loop.png"), dpi=160, facecolor=SURFACE)
+    fig.savefig(os.path.join(out, "abs_loop.png"), dpi=160, facecolor=SURFACE)
     plt.close(fig)
 
 
 def run_wheel(quick: bool = False) -> None:
-    """The single PINN: ablations, stress tests and the held-out comparison."""
+    """The single PINN: ablations, stress tests, the held-out comparison and the ABS loop."""
     print("=== One PINN: braking with wheel dynamics, cornering and pressure ===")
-    cases = wheel_study.run_cases((0,) if quick else (0, 1, 2, 3, 4))
+    seeds = (0,) if quick else (0, 1, 2, 3, 4)
+    out = tempfile.mkdtemp(prefix="wheel_study_") if quick else RESULTS
+    cases = wheel_study.run_cases(seeds)
+    held = wheel_study.run_held_out(seeds)
+    summary = wheel_study.summarise(held)
+    random = wheel_study.run_random(held, 9 if quick else 240)
+    random_summary = wheel_study.summarise_random(random)
     for name, es in cases.items():
-        print(f"  {name:32s} mu {np.mean([e['mu'] for e in es]):.3f}  lat {np.mean([e['lat'] for e in es]):.3f}  "
+        print(f"  {name:26s} mu {np.mean([e['mu'] for e in es]):.3f}  lat {np.mean([e['lat'] for e in es]):.3f}  "
               f"peak {np.mean([e['peak_s'] for e in es]):.3f}  Kb {np.mean([e['kb'] for e in es]):.1f}")
-    held = wheel_study.run_held_out((0,) if quick else (0, 1, 2, 3, 4))
-    summary = _summary(held)
     for tyre, s in summary.items():
         print(f"  --- {tyre} tyre")
         for m, e in s["models"].items():
-            print(f"  {m:38s} mu {e['mu']:.3f}  lat {e['lat']:.3f}  Kb {e['kb']:.1f}  stop {e['stop_mean']:.1f} / "
+            print(f"  {m:41s} mu {e['mu']:.3f}  lat {e['lat']:.3f}  Kb {e['kb']:.1f}  stop {e['stop_mean']:.1f} / "
                   f"{e['stop_worst']:.1f} %  lock {e['lock_mean']:.1f} / {e['lock_worst']:.1f} %")
         for effect, row in s["tracking"].items():
-            print(f"  {effect:26s} " + "  ".join(f"{k} {v:.3f}" for k, v in row.items()))
+            print(f"  {effect:24s} " + "  ".join(f"{k} {v:.4f}" for k, v in row.items()))
         for stop, row in s["control"].items():
-            print(f"  {stop:30s} " + "  ".join(f"{k} {v['extra']:.1f}% ({v['locked']:.2f} s locked)" for k, v in row.items()))
-    if quick:
-        return
-    _wheel_figures(held, summary)
-    _control_figure(next(r["state"] for r in held if r["tyre"] == "textbook" and r["seed"] == 0))
-    torch.save(next(r["state"] for r in held if r["tyre"] == "textbook" and r["seed"] == 0),
-               os.path.join("models", "wheel_pinn.pth"))
-    with open(os.path.join(RESULTS, "wheel_study.json"), "w") as f:
-        json.dump({"cases": cases, "held_out": summary,
-                   "runs": [{k: v for k, v in r.items() if k != "state"} for r in held]}, f, indent=1)
+            print(f"  {stop:31s} " + "  ".join(f"{k} {v['mean']:.1f} / {v['worst']:.1f} %" for k, v in row.items()))
+    print("  --- random stops")
+    for c, v in random_summary.items():
+        print(f"  {c:14s} mean {v['mean']:.1f}  median {v['median']:.1f}  95th percentile {v['p95']:.1f}  worst {v['worst']:.1f} %")
+    state = next(r["state"] for r in held if r["tyre"] == "textbook" and r["seed"] == 0)
+    with open(os.path.join(out, "wheel_study.json"), "w") as f:
+        runs = ",\n".join(json.dumps({k: v for k, v in r.items() if k != "state"}, allow_nan=False) for r in held)
+        more = ",\n".join(json.dumps(r, allow_nan=False) for r in random)
+        f.write(f'{{"cases": {json.dumps(cases, allow_nan=False)},\n"held_out": {json.dumps(summary, indent=1, allow_nan=False)},\n'
+                f'"random": {json.dumps(random_summary, indent=1, allow_nan=False)},\n"random_runs": [\n{more}\n],\n"runs": [\n{runs}\n]}}\n')
+    torch.save(state, os.path.join(out if quick else "models", "wheel_pinn.pth"))
+    _wheel_figures(held, summary, out)
+    _control_figure(state, out)
+    print(f"  wrote {out}")
 
 
 def main() -> None:
