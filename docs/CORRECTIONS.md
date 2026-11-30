@@ -22,7 +22,7 @@ An audit in August 2026 found three defects in the results (C1-C3) and one test 
 
 The symptom was visible in the published results all along: at brake-ramp τ = 0.01, where essentially no unmodeled effect is active, the EKF reported 21.5 % RMSE. A correctly specified estimator is at the noise floor there. **A method that is wrong when nothing is perturbed is misconfigured, not mismatch-sensitive** — that reading is what located the bug.
 
-Effect on the mismatch study (mean RMSE/$v_0$ over all 15 cells):
+Effect on the mismatch study (mean RMSE ÷ $v_0$ over all 15 cells):
 
 | Method | before | after |
 |---|---:|---:|
@@ -120,7 +120,7 @@ happen to the *next* caller, and that is the only method that finds this class a
 
 The third instance of the same lesson, and the one that changed the most numbers.
 
-`MuNet2D` (PINN-B) factorises $\mu_{\text{eff}}(s,p) = \mu_\theta(s)\cdot\mathrm{ramp}_\theta(p)$, which is
+`MuNet2D` (PINN-B) factorises $\mu_{\text{eff}}(s,p) = \mu_\theta(s)\cdot\mathrm{ramp}(p)$, which is
 genuinely under-determined. It carried two things to pin the split: a **concavity prior** on $\mu(s)$ —
 a guess about curve shape — and the **exact identity** $\mathrm{ramp}(1) = 1$, since at full brake
 pressure the ramp is complete and $\mu_{\text{eff}}(s,1)$ *is* the tyre curve. §3a argued the prior was

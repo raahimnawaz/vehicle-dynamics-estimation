@@ -382,7 +382,7 @@ Slip ratio $s = 1 - R\omega/v$, positive when braking. Two friction models are i
 
 ### Inverse problem
 
-Given observed $v_{\text{obs}}(t)$, recover $\theta = \lbrace \mu \text{ or } (B,C,D,E),\ k_{\text{drag}}\rbrace $ by minimising
+Given observed $v_{\text{obs}}(t)$, recover $\theta = \lbrace \mu \text{ or } (B,C,D,E), k_{\text{drag}}\rbrace$ by minimising
 
 $$\mathcal{L}(\theta) \thickspace =\thickspace  \sum_t \big(v_{\text{obs}}(t) - v_{\text{sim}}(t, \theta)\big)^2$$
 
