@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  # Fast feedback: the 25 unit tests that run in ~2 s.
+  # The unit tests, including the committed networks and the closed ABS loop.
   test:
     name: unit tests (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
@@ -33,16 +33,7 @@ jobs:
       - name: Run fast tests
         run: pytest -q
 
-  # The tests that actually guard the corrections in the README.
-  #
-  # pytest.ini sets `addopts = -m "not slow"`, so a plain `pytest -q` deselects
-  # four tests -- including test_no_method_is_broken_at_nominal, which exists
-  # specifically so the C1 drag inconsistency cannot come back. For a while
-  # this workflow ran only the fast suite, which meant the guard written to
-  # make C1 unrepeatable was never executed by anything except a developer who
-  # remembered to type `-m slow`. The other CI step, `reproduce.py --all`,
-  # cannot catch it either: that script has no numerical assertions, so a
-  # regression prints wrong numbers and exits 0.
+  # pytest.ini deselects the slow tests, which train networks, so they get a job of their own.
   regression-guards:
     name: regression guards (slow tests)
     runs-on: ubuntu-latest
@@ -124,11 +115,10 @@ jobs:
           echo "undefined symbols in the deployable binary:"
           nm -u cpp/build/footprint
 
-  # End-to-end: the pipeline runs from seeded inputs. This is a smoke test, not an assertion -- reproduce.py prints and
-  # plots but does not check anything, which is why `regression-guards` above
-  # exists. Bit-identical output is only expected on a fixed host; PyTorch does
-  # not promise cross-platform reproducibility, so this job checks that the
-  # pipeline runs end to end, not that it lands on the same weights.
+  # End to end: every stage, with the wheel study on one seed and written to a scratch folder,
+  # so that the figure, weight and results code runs too. It checks that the pipeline runs;
+  # the numbers are checked by the tests. PyTorch does not promise identical results across
+  # platforms.
   reproduce:
     name: reproduce pipeline
     runs-on: ubuntu-latest

@@ -2,7 +2,7 @@
 of a trace that includes pre-brake coast and post-brake rest.
 """
 
-import os
+from pathlib import Path
 
 import numpy as np
 
@@ -10,7 +10,7 @@ from src.data.telemetry import extract_braking_event, load_csv, resample_uniform
 
 
 def test_load_sample_csv():
-    path = os.path.join("data", "sample_braking.csv")
+    path = Path(__file__).parents[1] / "data" / "sample_braking.csv"
     t, v = load_csv(path)
     assert len(t) == len(v) > 50
     assert t[0] >= 0 and np.all(np.diff(t) > 0)
